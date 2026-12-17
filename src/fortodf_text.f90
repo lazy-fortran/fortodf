@@ -6,6 +6,9 @@ module fortodf_text
     !! spanned and covered cells, footnotes and endnotes, pictures and text
     !! frames, page numbers, the page layout of the first master page with
     !! its header and footer. Lengths become twips, font sizes half points.
+    !! Spreadsheets (.ods) become the model's sheets: cells with the text
+    !! LibreOffice stored for them, their cell styles, column widths, row
+    !! heights, spans, print ranges and each table's page style.
     use iso_fortran_env, only: int8, int64
     use fortstd, only: status_t, status_fail, STD_ERR_FORMAT, STD_ERR_IO, read_file, utf8_encode, utf8_next
     use fortstd_xml, only: xml_doc_t, xml_parse, xml_attr, xml_has_attr, xml_local, xml_next, xml_content, &
@@ -26,6 +29,8 @@ module fortodf_text
         NS_SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
     integer, parameter :: N_OFFICE = 1, N_STYLE = 2, N_TEXT = 3, N_TABLE = 4, N_DRAW = 5, NFO = 6, NSVG = 7
     integer, parameter :: EMU_PER_TWIP = 635
+    ! the largest sheet LibreOffice opens
+    integer, parameter :: MAX_COLS = 16384, MAX_ROWS = 1048576
 
     type :: ostyle_t
         !! A named style: its family, parent and element, resolved on demand.
@@ -66,6 +71,8 @@ module fortodf_text
         ! complete: the note or run, the document and the element
         integer, allocatable :: pending(:, :)
         integer :: n_pending = 0
+        ! spreadsheets: the cell style names behind d%cell_styles
+        character(len=128), allocatable :: cell_style_names(:)
     contains
         procedure :: image => odt_image
     end type odt_t
@@ -129,9 +136,13 @@ contains
         call defaults(d)
         call page_setup(d)
         office_text = find(d, 1, d%xml(1)%root, N_OFFICE, "body")
+        if (find(d, 1, office_text, N_OFFICE, "spreadsheet") > 0) then
+            call sheets_of(d, find(d, 1, office_text, N_OFFICE, "spreadsheet"))
+            return
+        end if
         if (office_text > 0) office_text = find(d, 1, office_text, N_OFFICE, "text")
         if (office_text == 0) then
-            st = status_fail(STD_ERR_FORMAT, "no office:text in content.xml")
+            st = status_fail(STD_ERR_FORMAT, "no office:text or office:spreadsheet in content.xml")
             return
         end if
         call blocks_of(d, 1, office_text, d%body, 0)
@@ -1536,5 +1547,601 @@ contains
             call move_alloc(grown, d%tables(t)%rows)
         end subroutine row
     end subroutine table_of
+
+
+    ! --- spreadsheets --------------------------------------------------------
+
+    subroutine sheets_of(d, node)
+        !! The tables of office:spreadsheet `node` as the model's sheets.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: node
+        integer :: c
+        type(sheet_t), allocatable :: grown(:)
+        allocate (d%sheets(0), d%cell_styles(0), d%cell_style_names(0))
+        ! style 1: the default cell style, for cells without a style
+        call cell_style(d, "Default", c)
+        c = d%xml(1)%nodes(node)%first
+        do while (c > 0)
+            if (is(d, 1, c, N_TABLE, "table")) then
+                allocate (grown(size(d%sheets) + 1))
+                grown(1:size(d%sheets)) = d%sheets
+                call move_alloc(grown, d%sheets)
+                call read_table(d, c, d%sheets(size(d%sheets)))
+            end if
+            c = d%xml(1)%nodes(c)%next
+        end do
+    end subroutine sheets_of
+
+    subroutine read_table(d, node, s)
+        !! One table:table: its columns, rows, cells, spans, print range and
+        !! page style.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: node
+        type(sheet_t), intent(out) :: s
+        character(len=128), allocatable :: col_style(:)
+        real, allocatable :: cw(:), rh(:)
+        logical, allocatable :: ch(:), rhid(:)
+        integer :: row, ncol, maxr, maxc, j
+        s%name = attr(d, 1, node, "table:name")
+        allocate (s%cells(64), s%merges(4, 0), col_style(0), cw(0), rh(0), ch(0), rhid(0))
+        ! LibreOffice's default column width (2.258 cm) and row height (0.452 cm)
+        s%default_width = 64.0
+        s%default_height = 12.8
+        s%header = ""
+        s%footer = ""
+        call page_style(d, style_of(d, "table", attr(d, 1, node, "table:style-name")), s)
+        call print_range(attr(d, 1, node, "table:print-ranges"), s%area)
+        ncol = 0
+        row = 0
+        call walk(node)
+        maxr = 0
+        maxc = 0
+        do j = 1, s%n_cells
+            maxr = max(maxr, s%cells(j)%row)
+            maxc = max(maxc, s%cells(j)%col)
+        end do
+        do j = 1, size(s%merges, 2)
+            maxr = max(maxr, s%merges(3, j))
+            maxc = max(maxc, s%merges(4, j))
+        end do
+        maxc = min(maxc, size(cw))
+        maxr = min(maxr, size(rh))
+        s%col_width = cw(1:maxc)
+        s%col_hidden = ch(1:maxc)
+        s%row_height = rh(1:maxr)
+        s%row_hidden = rhid(1:maxr)
+
+    contains
+
+        recursive subroutine walk(parent)
+            integer, intent(in) :: parent
+            integer :: c, n, k, st
+            c = d%xml(1)%nodes(parent)%first
+            do while (c > 0)
+                if (d%xml(1)%nodes(c)%kind == XML_ELEMENT) then
+                    select case (xml_local(d%xml(1), c))
+                    case ("table-column-group", "table-header-columns", "table-columns", &
+                        "table-row-group", "table-header-rows", "table-rows")
+                        call walk(c)
+                    case ("table-column")
+                        n = max(1, int_attr(attr(d, 1, c, "table:number-columns-repeated")))
+                        st = style_of(d, "table-column", attr(d, 1, c, "table:style-name"))
+                        if (st > 0) call resolve(d, st)
+                        do k = 1, min(n, MAX_COLS - ncol)
+                            call grow_cols(ncol + 1)
+                            ncol = ncol + 1
+                            col_style(ncol) = attr(d, 1, c, "table:default-cell-style-name")
+                            if (st > 0) cw(ncol) = d%styles(st)%width / 20.0
+                            ch(ncol) = attr(d, 1, c, "table:visibility") == "collapse"
+                        end do
+                    case ("table-row")
+                        call read_row(c)
+                    end select
+                end if
+                c = d%xml(1)%nodes(c)%next
+            end do
+        end subroutine walk
+
+        subroutine read_row(r)
+            integer, intent(in) :: r
+            integer :: n, k, st, c, col, cols, rows, span_c, span_r, j, style, first_row
+            character(len=:), allocatable :: name, text, kind
+            logical :: hidden, content
+            type(sheet_cell_t) :: cell
+            n = max(1, int_attr(attr(d, 1, r, "table:number-rows-repeated")))
+            st = style_of(d, "table-row", attr(d, 1, r, "table:style-name"))
+            if (st > 0) call resolve(d, st)
+            hidden = attr(d, 1, r, "table:visibility") == "collapse" .or. attr(d, 1, r, "table:visibility") == "filter"
+            first_row = row + 1
+            ! a run of repeated rows stores its height only where cells may be
+            n = min(n, MAX_ROWS - row)
+            if (n <= 0) return
+            if (n > 256 .or. (n > 1 .and. .not. has_content(r))) then
+                if (first_row + n - 1 <= size(rh) + 1024) then
+                    do k = 1, n
+                        call set_row(row + k, st, hidden)
+                    end do
+                end if
+                row = row + n
+                return
+            end if
+            do k = 1, n
+                row = row + 1
+                call set_row(row, st, hidden)
+                col = 0
+                c = d%xml(1)%nodes(r)%first
+                do while (c > 0)
+                    if (is(d, 1, c, N_TABLE, "table-cell") .or. is(d, 1, c, N_TABLE, "covered-table-cell")) then
+                        cols = max(1, int_attr(attr(d, 1, c, "table:number-columns-repeated")))
+                        if (is(d, 1, c, N_TABLE, "covered-table-cell")) then
+                            col = col + cols
+                            c = d%xml(1)%nodes(c)%next
+                            cycle
+                        end if
+                        name = attr(d, 1, c, "table:style-name")
+                        if (len(name) == 0) name = attr(d, 1, r, "table:default-cell-style-name")
+                        if (len(name) == 0 .and. col + 1 <= ncol) name = trim(col_style(col + 1))
+                        if (len(name) == 0) name = "Default"
+                        call cell_style(d, name, style)
+                        kind = attr(d, 1, c, "office:value-type")
+                        text = cell_text(d, c)
+                        content = len(kind) > 0 .or. len(text) > 0
+                        if (.not. content) then
+                            ! formatted empty cells print their fill and borders
+                            if (.not. visible_format(d%cell_styles(style)) .or. cols > 256) then
+                                col = col + cols
+                                c = d%xml(1)%nodes(c)%next
+                                cycle
+                            end if
+                        end if
+                        span_c = max(1, int_attr(attr(d, 1, c, "table:number-columns-spanned")))
+                        span_r = max(1, int_attr(attr(d, 1, c, "table:number-rows-spanned")))
+                        do j = 1, cols
+                            col = col + 1
+                            cell = sheet_cell_t()
+                            cell%row = row
+                            cell%col = col
+                            cell%style = style
+                            cell%text = text
+                            cell%formula = attr(d, 1, c, "table:formula")
+                            select case (kind)
+                            case ("float", "percentage", "currency")
+                                cell%kind = CELL_NUMBER
+                                cell%value = real_attr(attr(d, 1, c, "office:value"))
+                            case ("date", "time")
+                                cell%kind = CELL_NUMBER
+                            case ("boolean")
+                                cell%kind = CELL_BOOL
+                                cell%value = merge(1, 0, attr(d, 1, c, "office:boolean-value") == "true")
+                            case ("string")
+                                cell%kind = CELL_STRING
+                            case default
+                                cell%kind = CELL_EMPTY
+                                if (len(text) > 0) cell%kind = CELL_STRING
+                            end select
+                            if (len(text) == 0 .and. cell%kind == CELL_NUMBER) &
+                                cell%text = trim(attr(d, 1, c, "office:value"))
+                            if (len(cell%text) > 0 .and. cell%kind == CELL_EMPTY) cell%kind = CELL_STRING
+                            if (cell%kind == CELL_STRING .and. len(cell%text) > 0) then
+                                if (cell%text(1:1) == "#") cell%kind = merge(CELL_ERROR, CELL_STRING, &
+                                    len(attr(d, 1, c, "table:formula")) > 0 .and. len(kind) == 0)
+                            end if
+                            call sheet_add_cell(s, cell)
+                            if (span_c > 1 .or. span_r > 1) s%merges = reshape([s%merges, &
+                                [row, col, row + span_r - 1, col + span_c - 1]], [4, size(s%merges, 2) + 1])
+                        end do
+                    end if
+                    c = d%xml(1)%nodes(c)%next
+                end do
+            end do
+        end subroutine read_row
+
+        logical function has_content(r)
+            !! Whether row r holds a value, text or a formatted cell.
+            integer, intent(in) :: r
+            integer :: c, style
+            character(len=:), allocatable :: name
+            has_content = .true.
+            c = d%xml(1)%nodes(r)%first
+            do while (c > 0)
+                if (is(d, 1, c, N_TABLE, "table-cell")) then
+                    if (len(attr(d, 1, c, "office:value-type")) > 0) return
+                    if (d%xml(1)%nodes(c)%first > 0) return
+                    name = attr(d, 1, c, "table:style-name")
+                    if (len(name) > 0) then
+                        call cell_style(d, name, style)
+                        if (visible_format(d%cell_styles(style))) return
+                    end if
+                end if
+                c = d%xml(1)%nodes(c)%next
+            end do
+            has_content = .false.
+        end function has_content
+
+        subroutine set_row(at, st, hidden)
+            integer, intent(in) :: at, st
+            logical, intent(in) :: hidden
+            real, allocatable :: g(:)
+            logical, allocatable :: h(:)
+            integer :: n
+            if (at > size(rh)) then
+                n = max(2 * size(rh), at, 64)
+                allocate (g(n), h(n))
+                g = 0
+                h = .false.
+                g(1:size(rh)) = rh
+                h(1:size(rh)) = rhid
+                call move_alloc(g, rh)
+                call move_alloc(h, rhid)
+            end if
+            if (st > 0) rh(at) = d%styles(st)%row_height / 20.0
+            rhid(at) = hidden
+        end subroutine set_row
+
+        subroutine grow_cols(at)
+            integer, intent(in) :: at
+            real, allocatable :: g(:)
+            logical, allocatable :: h(:)
+            character(len=128), allocatable :: n(:)
+            integer :: m
+            if (at <= size(cw)) return
+            m = max(2 * size(cw), at, 64)
+            allocate (g(m), h(m), n(m))
+            g = 0
+            h = .false.
+            n = ""
+            g(1:size(cw)) = cw
+            h(1:size(cw)) = ch
+            n(1:size(cw)) = col_style
+            call move_alloc(g, cw)
+            call move_alloc(h, ch)
+            call move_alloc(n, col_style)
+        end subroutine grow_cols
+
+    end subroutine read_table
+
+    logical function visible_format(cs)
+        !! Whether a cell style shows on an empty cell (a fill or a border).
+        type(cell_style_t), intent(in) :: cs
+        visible_format = cs%fill >= 0 .or. any(cs%edge%style /= BORDER_NONE)
+    end function visible_format
+
+    function cell_text(d, node) result(t)
+        !! The paragraphs of a cell, one line each.
+        type(odt_t), intent(in) :: d
+        integer, intent(in) :: node
+        character(len=:), allocatable :: t
+        integer :: c
+        logical :: space
+        t = ""
+        c = d%xml(1)%nodes(node)%first
+        do while (c > 0)
+            if (is(d, 1, c, N_TEXT, "p") .or. is(d, 1, c, N_TEXT, "h")) then
+                if (len(t) > 0) t = t // achar(10)
+                space = .true.
+                t = t // plain(d, 1, c, space, .false.)
+            end if
+            c = d%xml(1)%nodes(c)%next
+        end do
+    end function cell_text
+
+    recursive function plain(d, k, node, space, codes) result(t)
+        !! The text of an element with ODF's white space rules; with `codes`,
+        !! fields as Excel's header codes.
+        type(odt_t), intent(in) :: d
+        integer, intent(in) :: k, node
+        logical, intent(inout) :: space
+        logical, intent(in) :: codes
+        character(len=:), allocatable :: t, s
+        integer :: c
+        t = ""
+        c = d%xml(k)%nodes(node)%first
+        do while (c > 0)
+            select case (d%xml(k)%nodes(c)%kind)
+            case (XML_TEXT, XML_CDATA)
+                s = collapse(xml_content(d%xml(k), c), space)
+                if (codes) s = amp(s)
+                t = t // s
+            case (XML_ELEMENT)
+                select case (xml_local(d%xml(k), c))
+                case ("s")
+                    t = t // repeat(" ", max(1, int_attr(attr(d, k, c, "text:c"))))
+                    space = .true.
+                case ("tab")
+                    t = t // " "
+                    space = .true.
+                case ("line-break")
+                    t = t // achar(10)
+                    space = .true.
+                case ("annotation", "note")
+                    continue
+                case ("sheet-name")
+                    t = t // field("&A")
+                case ("page-number")
+                    t = t // field("&P")
+                case ("page-count")
+                    t = t // field("&N")
+                case ("date")
+                    t = t // field("&D")
+                case ("time")
+                    t = t // field("&T")
+                case ("title", "file-name")
+                    t = t // field("&F")
+                case default
+                    t = t // plain(d, k, c, space, codes)
+                end select
+            end select
+            c = d%xml(k)%nodes(c)%next
+        end do
+
+    contains
+
+        function field(code) result(f)
+            character(*), intent(in) :: code
+            character(len=:), allocatable :: f
+            if (codes) then
+                f = code
+            else
+                f = xml_content(d%xml(k), c)
+            end if
+            space = .false.
+        end function field
+
+    end function plain
+
+    function amp(s) result(t)
+        !! s with each & doubled, as in Excel's header codes.
+        character(*), intent(in) :: s
+        character(len=:), allocatable :: t
+        integer :: j
+        t = ""
+        do j = 1, len(s)
+            t = t // s(j:j)
+            if (s(j:j) == "&") t = t // "&"
+        end do
+    end function amp
+
+    recursive subroutine cell_style(d, name, index)
+        !! The index in d%cell_styles of the cell style `name`, added on first use.
+        type(odt_t), intent(inout) :: d
+        character(*), intent(in) :: name
+        integer, intent(out) :: index
+        type(cell_style_t) :: cs
+        integer :: j
+        character(len=:), allocatable :: v
+        do index = 1, size(d%cell_style_names)
+            if (trim(d%cell_style_names(index)) == name) return
+        end do
+        j = style_of(d, "table-cell", name)
+        if (j == 0 .and. name /= "Default") then
+            call cell_style(d, "Default", index)
+            return
+        end if
+        cs = cell_style_t()
+        cs%v_align = CELL_BOTTOM
+        if (j > 0) then
+            call resolve(d, j)
+            cs%font = d%styles(j)%rp
+            if (d%styles(j)%tc%fill /= UNSET) cs%fill = d%styles(j)%tc%fill
+            cs%edge = d%styles(j)%tc%edge(1:4)
+            if (d%styles(j)%tc%valign /= UNSET) cs%v_align = d%styles(j)%tc%valign
+            if (chain_attr(d, j, "table-cell-properties", "style:text-align-source") /= "value-type") then
+                select case (chain_attr(d, j, "paragraph-properties", "fo:text-align"))
+                case ("start", "left"); cs%h_align = HALIGN_LEFT
+                case ("center"); cs%h_align = HALIGN_CENTER
+                case ("end", "right"); cs%h_align = HALIGN_RIGHT
+                case ("justify"); cs%h_align = HALIGN_JUSTIFY
+                end select
+            end if
+            if (chain_attr(d, j, "table-cell-properties", "style:repeat-content") == "true") cs%h_align = HALIGN_FILL
+            cs%wrap = chain_attr(d, j, "table-cell-properties", "fo:wrap-option") == "wrap"
+            v = chain_attr(d, j, "table-cell-properties", "style:rotation-angle")
+            if (len(v) > 0) then
+                cs%rotation = mod(nint(real_attr(v)), 360)
+                if (cs%rotation > 90) cs%rotation = max(0, 90 + 360 - cs%rotation)
+                if (cs%rotation > 180) cs%rotation = 0
+            end if
+            if (chain_attr(d, j, "table-cell-properties", "style:direction") == "ttb") cs%rotation = 255
+        else
+            cs%font = d%default_rp
+        end if
+        if (cs%font%size == UNSET) cs%font%size = 20
+        if (len_trim(cs%font%font) == 0) cs%font%font = "Liberation Sans"
+        d%cell_styles = [d%cell_styles, cs]
+        d%cell_style_names = [character(len=128) :: d%cell_style_names, name]
+        index = size(d%cell_styles)
+    end subroutine cell_style
+
+    recursive function chain_attr(d, j, element, qname) result(v)
+        !! Attribute qname of the child `element` of style j, else of its
+        !! parents and its family's default style; "" if none sets it.
+        type(odt_t), intent(in) :: d
+        integer, intent(in) :: j
+        character(*), intent(in) :: element, qname
+        character(len=:), allocatable :: v
+        integer :: c, p
+        v = ""
+        if (j <= 0) return
+        c = d%xml(d%styles(j)%doc)%nodes(d%styles(j)%node)%first
+        do while (c > 0)
+            if (d%xml(d%styles(j)%doc)%nodes(c)%kind == XML_ELEMENT) then
+                if (xml_local(d%xml(d%styles(j)%doc), c) == element) then
+                    v = attr(d, d%styles(j)%doc, c, qname)
+                    if (len(v) > 0) return
+                end if
+            end if
+            c = d%xml(d%styles(j)%doc)%nodes(c)%next
+        end do
+        p = 0
+        if (len_trim(d%styles(j)%parent) > 0) p = style_of(d, trim(d%styles(j)%family), trim(d%styles(j)%parent))
+        if (p == 0 .and. index(d%styles(j)%family, "default-") /= 1) p = style_of(d, "default-" // trim(d%styles(j)%family), "")
+        if (p > 0 .and. p /= j) v = chain_attr(d, p, element, qname)
+    end function chain_attr
+
+    subroutine page_style(d, table_style, s)
+        !! A table's page style: its size, orientation, margins, header and
+        !! footer, scale, grid, centring and page order.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: table_style
+        type(sheet_t), intent(inout) :: s
+        integer :: m, pl, k, c, mt, mb, head_h, foot_h, n
+        character(len=:), allocatable :: v
+        if (table_style > 0) then
+            s%hidden = chain_attr(d, table_style, "table-properties", "table:display") == "false"
+            m = style_of(d, "master-page", trim(d%styles(table_style)%master))
+        else
+            m = 0
+        end if
+        if (m == 0) m = style_of(d, "master-page", "Default")
+        if (m == 0) return
+        pl = style_of(d, "page-layout", trim(d%styles(m)%master))
+        if (pl == 0) return
+        k = d%styles(pl)%doc
+        c = find(d, k, d%styles(pl)%node, N_STYLE, "page-layout-properties")
+        mt = 1134
+        mb = 1134
+        if (c > 0) then
+            if (len(attr(d, k, c, "fo:page-width")) > 0) s%page_w = odf_twips(attr(d, k, c, "fo:page-width")) / 20.0
+            if (len(attr(d, k, c, "fo:page-height")) > 0) s%page_h = odf_twips(attr(d, k, c, "fo:page-height")) / 20.0
+            s%landscape = attr(d, k, c, "style:print-orientation") == "landscape"
+            s%margins(1) = odf_twips(attr(d, k, c, "fo:margin-left")) / 20.0
+            s%margins(2) = odf_twips(attr(d, k, c, "fo:margin-right")) / 20.0
+            mt = odf_twips(attr(d, k, c, "fo:margin-top"))
+            mb = odf_twips(attr(d, k, c, "fo:margin-bottom"))
+            v = attr(d, k, c, "style:print")
+            s%gridlines = index(" " // v // " ", " grid ") > 0
+            select case (attr(d, k, c, "style:table-centering"))
+            case ("horizontal"); s%center_h = .true.
+            case ("vertical"); s%center_v = .true.
+            case ("both"); s%center_h = .true.; s%center_v = .true.
+            end select
+            s%across = attr(d, k, c, "style:print-page-order") == "ltr"
+            v = attr(d, k, c, "style:scale-to")
+            if (len(v) > 0) s%scale = nint(odf_percent(v))
+            n = int_attr(attr(d, k, c, "style:scale-to-pages"))
+            if (n > 0) then
+                s%fit_width = 1
+                s%fit_height = n
+            end if
+            if (len(attr(d, k, c, "style:scale-to-X")) > 0 .or. len(attr(d, k, c, "style:scale-to-Y")) > 0) then
+                s%fit_width = int_attr(attr(d, k, c, "style:scale-to-X"))
+                s%fit_height = int_attr(attr(d, k, c, "style:scale-to-Y"))
+            end if
+        end if
+        head_h = header_room(d, k, find(d, k, d%styles(pl)%node, N_STYLE, "header-style"), .true.)
+        foot_h = header_room(d, k, find(d, k, d%styles(pl)%node, N_STYLE, "footer-style"), .false.)
+        s%header = header_codes(d, d%styles(m)%doc, find(d, d%styles(m)%doc, d%styles(m)%node, N_STYLE, "header"))
+        s%footer = header_codes(d, d%styles(m)%doc, find(d, d%styles(m)%doc, d%styles(m)%node, N_STYLE, "footer"))
+        if (head_h == 0) s%header = ""
+        if (foot_h == 0) s%footer = ""
+        ! the header stands at the top margin, the cells below its height
+        s%margins(5) = mt / 20.0
+        s%margins(6) = mb / 20.0
+        s%margins(3) = (mt + merge(head_h, 0, len(s%header) > 0)) / 20.0
+        s%margins(4) = (mb + merge(foot_h, 0, len(s%footer) > 0)) / 20.0
+    end subroutine page_style
+
+    function header_codes(d, k, node) result(t)
+        !! A master page's header or footer in Excel's codes.
+        type(odt_t), intent(in) :: d
+        integer, intent(in) :: k, node
+        character(len=:), allocatable :: t
+        integer :: c
+        t = ""
+        if (node <= 0) return
+        if (attr(d, k, node, "style:display") == "false") return
+        c = d%xml(k)%nodes(node)%first
+        do while (c > 0)
+            if (d%xml(k)%nodes(c)%kind == XML_ELEMENT) then
+                select case (xml_local(d%xml(k), c))
+                case ("region-left")
+                    t = t // "&L" // region(c)
+                case ("region-center")
+                    t = t // "&C" // region(c)
+                case ("region-right")
+                    t = t // "&R" // region(c)
+                case ("p")
+                    t = t // "&C" // region(node)
+                    return
+                end select
+            end if
+            c = d%xml(k)%nodes(c)%next
+        end do
+
+    contains
+
+        function region(r) result(x)
+            integer, intent(in) :: r
+            character(len=:), allocatable :: x
+            integer :: p
+            logical :: space
+            x = ""
+            p = d%xml(k)%nodes(r)%first
+            do while (p > 0)
+                if (is(d, k, p, N_TEXT, "p")) then
+                    if (len(x) > 0) x = x // achar(10)
+                    space = .true.
+                    x = x // plain(d, k, p, space, .true.)
+                end if
+                p = d%xml(k)%nodes(p)%next
+            end do
+        end function region
+
+    end function header_codes
+
+    subroutine print_range(v, area)
+        !! The first range of table:print-ranges ("Sheet1.A1:Sheet1.D10",
+        !! "$Sheet1.$A$1:.$D$10") as first row, column, last row, column.
+        character(*), intent(in) :: v
+        integer, intent(out) :: area(4)
+        character(len=:), allocatable :: r
+        integer :: colon, blank
+        area = 0
+        r = trim(adjustl(v))
+        if (len(r) == 0) return
+        blank = index(r, " ")
+        if (blank > 0) r = r(1:blank - 1)
+        colon = index(r, ":")
+        if (colon == 0) return
+        call ref(r(1:colon - 1), area(1), area(2))
+        call ref(r(colon + 1:), area(3), area(4))
+        if (any(area <= 0)) area = 0
+
+    contains
+
+        subroutine ref(t, row, col)
+            character(*), intent(in) :: t
+            integer, intent(out) :: row, col
+            integer :: j, dot, ios
+            character(len=:), allocatable :: u
+            dot = index(t, ".", back=.true.)
+            u = ""
+            do j = dot + 1, len(t)
+                if (t(j:j) /= "$") u = u // t(j:j)
+            end do
+            col = 0
+            row = 0
+            j = 1
+            do while (j <= len(u))
+                if (u(j:j) < "A" .or. u(j:j) > "Z") exit
+                col = 26 * col + iachar(u(j:j)) - iachar("A") + 1
+                j = j + 1
+            end do
+            if (j <= len(u)) then
+                read (u(j:), *, iostat=ios) row
+                if (ios /= 0) row = 0
+            end if
+        end subroutine ref
+
+    end subroutine print_range
+
+    real(8) function real_attr(v) result(x)
+        character(*), intent(in) :: v
+        integer :: ios
+        x = 0
+        if (len_trim(v) == 0) return
+        read (v, *, iostat=ios) x
+        if (ios /= 0) x = 0
+    end function real_attr
 
 end module fortodf_text
