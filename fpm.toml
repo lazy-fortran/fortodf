@@ -1,0 +1,21 @@
+name = "fortodf"
+version = "0.1.0"
+license = "MIT"
+author = "Christopher Albert"
+maintainer = "albert@tugraz.at"
+copyright = "Copyright 2026, Christopher Albert"
+description = "OpenDocument in Fortran: text documents read into the common document model"
+
+[build]
+auto-executables = false
+auto-tests = true
+
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"
+
+[dependencies]
+fortstd = { git = "https://github.com/lazy-fortran/fortstd.git", rev = "94d60fc4117fd830fbd9a3a4b0e636eb0b1833cd" }
+fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "e1d8effa5f4eb5acdd9d69e78cf1f3a03f392548" }
+fortdoc = { git = "https://github.com/lazy-fortran/fortdoc.git", rev = "67f15e0e27e9de1b679ed7ca2dc0b1757fc710d9" }
