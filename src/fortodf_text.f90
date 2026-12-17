@@ -249,6 +249,8 @@ contains
                     d%face_names = [character(len=128) :: d%face_names, attr(d, k, c, "style:name")]
                     d%face_families = [character(len=128) :: d%face_families, &
                         unquote(attr(d, k, c, "svg:font-family"))]
+                    call font_entry(d, unquote(attr(d, k, c, "svg:font-family")), &
+                        attr(d, k, c, "style:font-family-generic"))
                 case ("style", "default-style", "list-style", "outline-style", "page-layout", "master-page")
                     call add_style(d, k, c)
                 end select
@@ -296,6 +298,43 @@ contains
             end select
         end associate
     end subroutine add_style
+
+    subroutine font_entry(d, family, generic)
+        !! The font table entry of a face: what LibreOffice on Linux draws
+        !! when the family is not installed is fontconfig's default of its
+        !! generic family (Noto Serif for roman, Noto Sans Mono for modern,
+        !! else Noto Sans).
+        type(odt_t), intent(inout) :: d
+        character(*), intent(in) :: family, generic
+        character(len=64) :: alt
+        if (.not. allocated(d%font_names)) then
+            allocate (d%font_names(0), d%font_alts(0), d%font_classes(0), d%font_sigs(0), d%font_panose(0))
+        end if
+        ! fontconfig's metric aliases first, as LibreOffice finds them
+        select case (family)
+        case ("Arial", "Helvetica", "Arial Unicode MS", "Helvetica Neue")
+            alt = "Liberation Sans"
+        case ("Times New Roman", "Times", "Times Roman")
+            alt = "Liberation Serif"
+        case ("Courier New", "Courier")
+            alt = "Liberation Mono"
+        case ("Calibri")
+            alt = "Carlito"
+        case ("Cambria")
+            alt = "Caladea"
+        case default
+            select case (generic)
+            case ("roman"); alt = "Noto Serif"
+            case ("modern"); alt = "Noto Sans Mono"
+            case default; alt = "Noto Sans"
+            end select
+        end select
+        d%font_names = [character(len=64) :: d%font_names, family]
+        d%font_alts = [character(len=64) :: d%font_alts, alt]
+        d%font_classes = [character(len=64) :: d%font_classes, generic]
+        d%font_sigs = [d%font_sigs, .false.]
+        d%font_panose = [d%font_panose, .false.]
+    end subroutine font_entry
 
     integer function style_of(d, family, name) result(j)
         !! The style of that family and name, 0 if none; automatic styles of
@@ -766,7 +805,8 @@ contains
 
     integer function header_room(d, k, hs, header) result(h)
         !! The height a header (or footer) takes from the body: its least
-        !! height and its spacing to the body; 0 without one.
+        !! height, which in LibreOffice includes its spacing to the body; 0
+        !! without one.
         type(odt_t), intent(in) :: d
         integer, intent(in) :: k, hs
         logical, intent(in) :: header
@@ -776,10 +816,12 @@ contains
         c = find(d, k, hs, N_STYLE, "header-footer-properties")
         if (c <= 0) return
         h = odf_twips(attr(d, k, c, "fo:min-height"))
-        if (header) then
-            h = h + odf_twips(attr(d, k, c, "fo:margin-bottom"))
-        else
-            h = h + odf_twips(attr(d, k, c, "fo:margin-top"))
+        if (h == 0) then
+            if (header) then
+                h = odf_twips(attr(d, k, c, "fo:margin-bottom"))
+            else
+                h = odf_twips(attr(d, k, c, "fo:margin-top"))
+            end if
         end if
     end function header_room
 
