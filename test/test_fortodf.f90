@@ -76,9 +76,77 @@ program test_fortodf
     call check(d%sections(1)%page_w == 11906 .and. d%sections(1)%left == 1134 .and. d%default_tab == 709, &
         "the page layout and the default tab stop")
     call check(.not. d%para_space_max, "LibreOffice adds the spaces between paragraphs")
+    call check_sheet()
     if (failures > 0) error stop 1
     print '(a)', "fortodf: all checks passed"
 contains
+    subroutine check_sheet()
+        !! A spreadsheet: a default cell style, a centred bold style, a column
+        !! 3 cm wide repeated twice, a row repeated twice, a number with the
+        !! text LibreOffice shows, a cell spanning two columns, empty rows
+        !! repeated a million times, a print range and a header with the
+        !! sheet name.
+        type(zip_writer_t) :: z
+        type(odt_t) :: b
+        integer :: j
+        call zip_add(z, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.spreadsheet"), 0)
+        call zip_add(z, "styles.xml", str_to_bytes('<office:document-styles ' // NS // '><office:styles>' // &
+            '<style:style style:name="Default" style:family="table-cell"><style:text-properties ' // &
+            'fo:font-family="Liberation Sans" fo:font-size="10pt"/></style:style></office:styles>' // &
+            '<office:automatic-styles><style:page-layout style:name="pm1"><style:page-layout-properties ' // &
+            'fo:page-width="21cm" fo:page-height="29.7cm" fo:margin-top="2cm" fo:margin-bottom="2cm" ' // &
+            'fo:margin-left="2cm" fo:margin-right="2cm" style:print-page-order="ltr"/><style:header-style>' // &
+            '<style:header-footer-properties fo:min-height="0.75cm" fo:margin-bottom="0.25cm"/>' // &
+            '</style:header-style></style:page-layout></office:automatic-styles><office:master-styles>' // &
+            '<style:master-page style:name="Default" style:page-layout-name="pm1"><style:header>' // &
+            '<style:region-center><text:p>A&amp;<text:sheet-name>???</text:sheet-name></text:p>' // &
+            '</style:region-center></style:header></style:master-page></office:master-styles>' // &
+            '</office:document-styles>'))
+        call zip_add(z, "content.xml", str_to_bytes('<office:document-content ' // NS // '>' // &
+            '<office:automatic-styles><style:style style:name="co1" style:family="table-column">' // &
+            '<style:table-column-properties style:column-width="3cm"/></style:style>' // &
+            '<style:style style:name="ro1" style:family="table-row"><style:table-row-properties ' // &
+            'style:row-height="1cm"/></style:style><style:style style:name="ce1" style:family="table-cell" ' // &
+            'style:parent-style-name="Default"><style:table-cell-properties style:text-align-source="fix"/>' // &
+            '<style:paragraph-properties fo:text-align="center"/><style:text-properties fo:font-weight="bold"/>' // &
+            '</style:style></office:automatic-styles><office:body><office:spreadsheet>' // &
+            '<table:table table:name="One" table:print-ranges="One.A1:One.$C$3">' // &
+            '<table:table-column table:style-name="co1" table:number-columns-repeated="2"/>' // &
+            '<table:table-column table:number-columns-repeated="1022"/>' // &
+            '<table:table-row table:style-name="ro1" table:number-rows-repeated="2">' // &
+            '<table:table-cell office:value-type="string" table:style-name="ce1"><text:p>a  b</text:p>' // &
+            '</table:table-cell><table:table-cell office:value-type="float" office:value="1.5">' // &
+            '<text:p>1,50</text:p></table:table-cell></table:table-row><table:table-row>' // &
+            '<table:table-cell table:number-columns-spanned="2" office:value-type="string"><text:p>wide' // &
+            '</text:p></table:table-cell><table:covered-table-cell/></table:table-row>' // &
+            '<table:table-row table:number-rows-repeated="1048573"><table:table-cell ' // &
+            'table:number-columns-repeated="1024"/></table:table-row></table:table>' // &
+            '</office:spreadsheet></office:body></office:document-content>'))
+        call zip_finish(z, bytes)
+        call odt_open(bytes, b, st)
+        call check(st%ok(), "the spreadsheet opens")
+        if (.not. st%ok()) return
+        call check(size(b%sheets) == 1, "one sheet")
+        if (size(b%sheets) /= 1) return
+        associate (s => b%sheets(1))
+            call check(s%name == "One" .and. s%n_cells == 5, "the sheet's name and its five cells")
+            call check(size(s%col_width) == 2 .and. abs(s%col_width(1) - 85.04) < 0.05 .and. &
+                size(s%row_height) == 3 .and. abs(s%row_height(2) - 28.35) < 0.05, &
+                "column widths and row heights to the used range")
+            j = s%cells(1)%style
+            call check(s%cells(1)%text == "a b" .and. b%cell_styles(j)%h_align == HALIGN_CENTER .and. &
+                b%cell_styles(j)%font%bold == 1 .and. b%cell_styles(j)%font%size == 20, &
+                "a string in its style over the default cell style")
+            call check(s%cells(2)%kind == CELL_NUMBER .and. s%cells(2)%value == 1.5d0 .and. &
+                s%cells(2)%text == "1,50" .and. b%cell_styles(s%cells(2)%style)%h_align == HALIGN_GENERAL, &
+                "a number with its shown text")
+            call check(size(s%merges, 2) == 1 .and. all(s%merges(:, 1) == [3, 1, 3, 2]), "a spanned cell")
+            call check(all(s%area == [1, 1, 3, 3]), "the print range")
+            call check(s%header == "&CA&&&A" .and. s%across .and. abs(s%margins(5) - 56.69) < 0.05 .and. &
+                abs(s%margins(3) - 77.95) < 0.05, "the header, its room and the page order")
+        end associate
+    end subroutine check_sheet
+
     subroutine check(ok, what)
         logical, intent(in) :: ok
         character(*), intent(in) :: what
