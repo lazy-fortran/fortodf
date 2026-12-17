@@ -1558,6 +1558,11 @@ contains
         integer :: c
         type(sheet_t), allocatable :: grown(:)
         allocate (d%sheets(0), d%cell_styles(0), d%cell_style_names(0))
+        ! LibreOffice Calc's own default: Liberation Sans at 10 pt
+        if (style_of(d, "default-paragraph", "") == 0) then
+            d%default_rp%size = 20
+            d%default_rp%font = "Liberation Sans"
+        end if
         ! style 1: the default cell style, for cells without a style
         call cell_style(d, "Default", c)
         c = d%xml(1)%nodes(node)%first
@@ -1582,6 +1587,7 @@ contains
         real, allocatable :: cw(:), rh(:)
         logical, allocatable :: ch(:), rhid(:)
         integer :: row, ncol, maxr, maxc, j
+        logical :: zeros
         s%name = attr(d, 1, node, "table:name")
         allocate (s%cells(64), s%merges(4, 0), col_style(0), cw(0), rh(0), ch(0), rhid(0))
         ! LibreOffice's default column width (2.258 cm) and row height (0.452 cm)
@@ -1589,7 +1595,7 @@ contains
         s%default_height = 12.8
         s%header = ""
         s%footer = ""
-        call page_style(d, style_of(d, "table", attr(d, 1, node, "table:style-name")), s)
+        call page_style(d, style_of(d, "table", attr(d, 1, node, "table:style-name")), s, zeros)
         call print_range(attr(d, 1, node, "table:print-ranges"), s%area)
         ncol = 0
         row = 0
@@ -1656,7 +1662,7 @@ contains
             ! a run of repeated rows stores its height only where cells may be
             n = min(n, MAX_ROWS - row)
             if (n <= 0) return
-            if (n > 256 .or. (n > 1 .and. .not. has_content(r))) then
+            if (n > 84 .or. (n > 1 .and. .not. has_content(r))) then
                 if (first_row + n - 1 <= size(rh) + 1024) then
                     do k = 1, n
                         call set_row(row + k, st, hidden)
@@ -1687,8 +1693,10 @@ contains
                         text = cell_text(d, c)
                         content = len(kind) > 0 .or. len(text) > 0
                         if (.not. content) then
-                            ! formatted empty cells print their fill and borders
-                            if (.not. visible_format(d%cell_styles(style)) .or. cols > 256) then
+                            ! formatted empty cells print their fill and borders,
+                            ! except runs of over 30 alike (LibreOffice's
+                            ! SC_COLUMNS_STOP) or of over 84 rows (SC_VISATTR_STOP)
+                            if (.not. visible_format(d%cell_styles(style)) .or. cols > 30) then
                                 col = col + cols
                                 c = d%xml(1)%nodes(c)%next
                                 cycle
@@ -1721,6 +1729,9 @@ contains
                             end select
                             if (len(text) == 0 .and. cell%kind == CELL_NUMBER) &
                                 cell%text = trim(attr(d, 1, c, "office:value"))
+                            ! a page style without zero values prints none
+                            if (.not. zeros .and. cell%kind == CELL_NUMBER .and. cell%value == 0 .and. &
+                                kind /= "date" .and. kind /= "time") cell%text = ""
                             if (len(cell%text) > 0 .and. cell%kind == CELL_EMPTY) cell%kind = CELL_STRING
                             if (cell%kind == CELL_STRING .and. len(cell%text) > 0) then
                                 if (cell%text(1:1) == "#") cell%kind = merge(CELL_ERROR, CELL_STRING, &
@@ -1924,6 +1935,7 @@ contains
             cs%font = d%styles(j)%rp
             if (d%styles(j)%tc%fill /= UNSET) cs%fill = d%styles(j)%tc%fill
             cs%edge = d%styles(j)%tc%edge(1:4)
+            where (cs%edge%style == UNSET) cs%edge%style = BORDER_NONE
             if (d%styles(j)%tc%valign /= UNSET) cs%v_align = d%styles(j)%tc%valign
             if (chain_attr(d, j, "table-cell-properties", "style:text-align-source") /= "value-type") then
                 select case (chain_attr(d, j, "paragraph-properties", "fo:text-align"))
@@ -1978,14 +1990,17 @@ contains
         if (p > 0 .and. p /= j) v = chain_attr(d, p, element, qname)
     end function chain_attr
 
-    subroutine page_style(d, table_style, s)
-        !! A table's page style: its size, orientation, margins, header and
-        !! footer, scale, grid, centring and page order.
+    subroutine page_style(d, table_style, s, zeros)
+        !! A table's page style: its size, orientation, margins (LibreOffice's
+        !! 2 cm where unset), header and footer, scale, grid, centring, page
+        !! order and whether zeros print.
         type(odt_t), intent(inout) :: d
         integer, intent(in) :: table_style
         type(sheet_t), intent(inout) :: s
+        logical, intent(out) :: zeros
         integer :: m, pl, k, c, mt, mb, head_h, foot_h, n
         character(len=:), allocatable :: v
+        zeros = .true.
         if (table_style > 0) then
             s%hidden = chain_attr(d, table_style, "table-properties", "table:display") == "false"
             m = style_of(d, "master-page", trim(d%styles(table_style)%master))
@@ -2004,12 +2019,14 @@ contains
             if (len(attr(d, k, c, "fo:page-width")) > 0) s%page_w = odf_twips(attr(d, k, c, "fo:page-width")) / 20.0
             if (len(attr(d, k, c, "fo:page-height")) > 0) s%page_h = odf_twips(attr(d, k, c, "fo:page-height")) / 20.0
             s%landscape = attr(d, k, c, "style:print-orientation") == "landscape"
-            s%margins(1) = odf_twips(attr(d, k, c, "fo:margin-left")) / 20.0
-            s%margins(2) = odf_twips(attr(d, k, c, "fo:margin-right")) / 20.0
-            mt = odf_twips(attr(d, k, c, "fo:margin-top"))
-            mb = odf_twips(attr(d, k, c, "fo:margin-bottom"))
+            s%margins(1:2) = 1134 / 20.0
+            if (len(attr(d, k, c, "fo:margin-left")) > 0) s%margins(1) = odf_twips(attr(d, k, c, "fo:margin-left")) / 20.0
+            if (len(attr(d, k, c, "fo:margin-right")) > 0) s%margins(2) = odf_twips(attr(d, k, c, "fo:margin-right")) / 20.0
+            if (len(attr(d, k, c, "fo:margin-top")) > 0) mt = odf_twips(attr(d, k, c, "fo:margin-top"))
+            if (len(attr(d, k, c, "fo:margin-bottom")) > 0) mb = odf_twips(attr(d, k, c, "fo:margin-bottom"))
             v = attr(d, k, c, "style:print")
             s%gridlines = index(" " // v // " ", " grid ") > 0
+            zeros = len(v) == 0 .or. index(" " // v // " ", " zero-values ") > 0
             select case (attr(d, k, c, "style:table-centering"))
             case ("horizontal"); s%center_h = .true.
             case ("vertical"); s%center_v = .true.
