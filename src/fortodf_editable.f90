@@ -52,6 +52,10 @@ contains
             st = status_fail(STD_ERR_ARGUMENT, "tracked changes are " // NOT_YET)
             return
         end if
+        if (index(text, achar(12)) > 0) then
+            st = status_fail(STD_ERR_ARGUMENT, "page breaks are " // NOT_YET)
+            return
+        end if
         p = normal(d, at)
         if (.not. para_ok(d, p%para, st)) return
         if (p%run > 0) then
@@ -704,7 +708,8 @@ contains
                 i = i + m
                 after_space = .true.
             case default
-                call b%add(xml_escape(t(i:i)))
+                ! XML 1.0 has no other control characters
+                if (iachar(t(i:i)) >= 32) call b%add(xml_escape(t(i:i)))
                 after_space = .false.
                 i = i + 1
             end select
