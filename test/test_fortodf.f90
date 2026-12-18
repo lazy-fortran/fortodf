@@ -584,7 +584,8 @@ contains
 
     subroutine check_formatting_written()
         !! Character, paragraph, cell, row and page formatting, a link over
-        !! text and a tab, a comment, headers of all pages, the first page and even
+        !! text and a tab, comments that overlap, on no text and at the end of a
+        !! paragraph, headers of all pages, the first page and even
         !! pages, and a note's own number mark written and
         !! read back the same; the mark keeps its font, and no space is added
         !! before text that starts with one.
@@ -663,8 +664,8 @@ contains
         m%sections(1)%even_footer_blocks = blocks
         m%even_odd = .true.
         ! a comment over the link
-        allocate (m%comments(2))
-        m%n_comments = 2
+        allocate (m%comments(4))
+        m%n_comments = 4
         m%comments(1) = comment_t(id=1, author="A. Reviewer")
         h = doc_add_para(m, pprops_t(), rprops_t())
         r = doc_add_run(m, RUN_TEXT, "why?", rprops_t())
@@ -673,17 +674,24 @@ contains
         call doc_add_block(m, BLOCK_PARA, h, blocks)
         m%comments(1)%blocks = blocks
         ! and one on no text, before the tab
-        m%comments(2) = comment_t(id=2, author="B. Reader", run=3)
+        m%comments(3) = comment_t(id=3, author="B. Reader", run=3)
         h = doc_add_para(m, pprops_t(), rprops_t())
         r = doc_add_run(m, RUN_TEXT, "here", rprops_t())
         m%paras(h)%n_runs = 1
         blocks = [integer ::]
         call doc_add_block(m, BLOCK_PARA, h, blocks)
-        m%comments(2)%blocks = blocks
+        m%comments(3)%blocks = blocks
+        ! one more on the link, and one at the end of the first paragraph
+        m%comments(2) = comment_t(id=2, author="C", run=2, last=2, blocks=blocks)
+        m%comments(4) = comment_t(id=4, author="D", run=m%paras(p)%first_run + m%paras(p)%n_runs, para=p, &
+            blocks=blocks)
         call odt_write(m, "build/test_fortodf_edit/formatting.odt", st)
         call odt_open_file("build/test_fortodf_edit/formatting.odt", back, st)
         call check(st%ok() .and. doc_diff(m, back) == "", "formatting written reads back the same: " // &
             doc_diff(m, back))
+        blocks = doc_body_paras(back)
+        if (back%n_comments == 4) call check(back%comments(4)%para == blocks(1) .and. &
+            back%comments(4)%last < back%comments(4)%run, "a comment at the end of a paragraph")
     end subroutine check_formatting_written
 
     subroutine check_breaks_and_math_written()

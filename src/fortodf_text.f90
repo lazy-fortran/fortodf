@@ -1685,9 +1685,7 @@ contains
                 case ("annotation")
                     if (is(d, k, c, N_OFFICE, "annotation")) call annotation(d, k, c)
                 case ("annotation-end")
-                    if (d%comment_now > 0) then
-                        if (trim(d%comment_names(d%comment_now)) == attr(d, k, c, "office:name")) d%comment_now = 0
-                    end if
+                    call annotation_end(d, attr(d, k, c, "office:name"))
                 case ("bookmark", "bookmark-start", "bookmark-end", "soft-page-break", "reference-mark", "reference-mark-start", "reference-mark-end", &
                     "toc-mark", "alphabetical-index-mark", "sequence-decls", "tracked-changes")
                     continue
@@ -1802,7 +1800,7 @@ contains
         if (size(d%comment_names) < size(d%comments)) d%comment_names = [character(len=64) :: d%comment_names, &
             (" ", j = 1, size(d%comments) - size(d%comment_names))]
         d%n_comments = d%n_comments + 1
-        d%comments(d%n_comments) = comment_t(id=d%n_comments, run=d%n_runs + 1)
+        d%comments(d%n_comments) = comment_t(id=d%n_comments, run=d%n_runs + 1, para=d%n_paras)
         allocate (d%comments(d%n_comments)%blocks(0))
         d%comment_names(d%n_comments) = attr(d, k, c, "office:name")
         j = d%xml(k)%nodes(c)%first
@@ -1813,8 +1811,32 @@ contains
             j = d%xml(k)%nodes(j)%next
         end do
         call pend(d, 3, d%n_comments, k, c)
-        if (len_trim(d%comment_names(d%n_comments)) > 0) d%comment_now = d%n_comments
+        ! a range open until its end (last -1)
+        if (len_trim(d%comment_names(d%n_comments)) > 0) then
+            d%comment_now = d%n_comments
+            d%comments(d%n_comments)%last = -1
+        end if
     end subroutine annotation
+
+    subroutine annotation_end(d, name)
+        !! The end of the range of the comment `name`; the runs that follow
+        !! are in the latest range still open.
+        type(odt_t), intent(inout) :: d
+        character(*), intent(in) :: name
+        integer :: j
+        if (len(name) == 0) return
+        do j = d%n_comments, 1, -1
+            if (d%comments(j)%last /= -1 .or. trim(d%comment_names(j)) /= name) cycle
+            d%comments(j)%last = d%n_runs
+            exit
+        end do
+        d%comment_now = 0
+        do j = d%n_comments, 1, -1
+            if (d%comments(j)%last /= -1) cycle
+            d%comment_now = j
+            exit
+        end do
+    end subroutine annotation_end
 
     subroutine pend(d, kind, index, k, c)
         type(odt_t), intent(inout) :: d

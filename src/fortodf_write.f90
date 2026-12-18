@@ -51,9 +51,10 @@ module fortodf_write
         integer :: n_tables = 0, n_pictures = 0, n_objects = 0
         ! a note's own number mark, which OpenDocument shows by itself
         integer :: skip_run = 0
-        ! the comment whose range is open, and the depth of notes and
+        ! each comment's first and last run, and the depth of notes and
         ! comments being written inside the text
-        integer :: comment = 0, nested = 0
+        integer, allocatable :: c_first(:), c_last(:)
+        integer :: nested = 0
         ! the master page the next body paragraph or table starts
         character(len=:), allocatable :: master
     end type writer_t
@@ -69,6 +70,11 @@ contains
         type(builder_t) :: body
         integer(int8), allocatable :: bytes(:)
         character(len=:), allocatable :: master, master_styles
+        integer :: c
+        allocate (w%c_first(d%n_comments), w%c_last(d%n_comments))
+        do c = 1, d%n_comments
+            call doc_comment_range(d, c, w%c_first(c), w%c_last(c))
+        end do
         call new_styles(w%auto, "")
         ! ODF wants the mimetype first and stored
         call zip_add(w%zip, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.text"), 0)
@@ -268,44 +274,59 @@ contains
         if (tag == "text:h") call b%add(' text:outline-level="' // itoa(d%paras(p)%level + 1) // '"')
         call b%add(">")
         do j = lo, hi
+            if (w%nested == 0) call comment_starts(d, w, p, j, b)
             call run(d, w, j, b)
+            if (w%nested == 0) call comment_ends(d, w, j, b)
         end do
-        ! a comment's range ends here unless later runs go on in it (notes'
-        ! and comments' own runs, which come later, are in none)
-        if (w%nested == 0 .and. w%comment > 0) then
-            if (.not. any(d%runs(hi + 1:d%n_runs)%comment == w%comment)) call comment_turn(d, w, 0, b)
-        end if
+        if (w%nested == 0 .and. hi >= d%paras(p)%first_run + d%paras(p)%n_runs - 1) call comment_tail(d, w, p, b)
         call b%add("</" // tag // ">")
     end subroutine piece
 
-    recursive subroutine point_comments(d, w, r, b)
-        !! The comments on no text that stand before run r.
+    recursive subroutine comment_tail(d, w, p, b)
+        !! The comments on no text at the end of paragraph p.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: p
+        type(builder_t), intent(inout) :: b
+        integer :: c, lo, hi
+        lo = d%paras(p)%first_run
+        hi = lo + d%paras(p)%n_runs - 1
+        do c = 1, d%n_comments
+            if (d%comments(c)%para /= p .or. w%c_last(c) >= w%c_first(c)) cycle
+            if (w%c_first(c) >= lo .and. w%c_first(c) <= hi) cycle
+            call comment_start(d, w, c, b)
+            call b%add('<office:annotation-end office:name="c' // itoa(c) // '"/>')
+        end do
+    end subroutine comment_tail
+
+    recursive subroutine comment_starts(d, w, p, r, b)
+        !! The comments whose ranges start before run r, and those on no text
+        !! that stand there.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: p, r
+        type(builder_t), intent(inout) :: b
+        integer :: c
+        do c = 1, d%n_comments
+            if (w%c_first(c) /= r) cycle
+            if (w%c_last(c) < r .and. d%comments(c)%para > 0 .and. d%comments(c)%para /= p) cycle
+            call comment_start(d, w, c, b)
+            if (w%c_last(c) < r) call b%add('<office:annotation-end office:name="c' // itoa(c) // '"/>')
+        end do
+    end subroutine comment_starts
+
+    subroutine comment_ends(d, w, r, b)
+        !! The ends of the ranges that end after run r.
         class(document_t), intent(in) :: d
         type(writer_t), intent(inout) :: w
         integer, intent(in) :: r
         type(builder_t), intent(inout) :: b
         integer :: c
         do c = 1, d%n_comments
-            if (d%comments(c)%run /= r) cycle
-            if (any(d%runs(1:d%n_runs)%comment == c)) cycle
-            call comment_start(d, w, c, b)
-            call b%add('<office:annotation-end office:name="c' // itoa(c) // '"/>')
+            if (w%c_last(c) == r .and. w%c_first(c) <= r) &
+                call b%add('<office:annotation-end office:name="c' // itoa(c) // '"/>')
         end do
-    end subroutine point_comments
-
-    recursive subroutine comment_turn(d, w, c, b)
-        !! Ends the open comment's range and starts comment c's (0 none).
-        class(document_t), intent(in) :: d
-        type(writer_t), intent(inout) :: w
-        integer, intent(in) :: c
-        type(builder_t), intent(inout) :: b
-        if (c == w%comment) return
-        if (w%comment > 0) call b%add('<office:annotation-end office:name="c' // itoa(w%comment) // '"/>')
-        w%comment = 0
-        if (c <= 0 .or. c > d%n_comments) return
-        w%comment = c
-        call comment_start(d, w, c, b)
-    end subroutine comment_turn
+    end subroutine comment_ends
 
     recursive subroutine comment_start(d, w, c, b)
         !! Comment c with its author and text, where its range starts.
@@ -358,9 +379,7 @@ contains
         character(len=:), allocatable :: style, inner
         type(builder_t) :: note
         associate (x => d%runs(r))
-            if (w%nested == 0) call point_comments(d, w, r, b)
             if (x%change == CHANGE_DELETE .or. r == w%skip_run) return
-            if (w%nested == 0) call comment_turn(d, w, x%comment, b)
             inner = ""
             select case (x%kind)
             case (RUN_TEXT)
