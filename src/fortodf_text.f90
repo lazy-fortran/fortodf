@@ -58,6 +58,11 @@ module fortodf_text
         integer :: value(10) = 0
     end type counter_t
 
+    type, public :: added_t
+        !! A part an edit added to the package (a picture), by name.
+        character(len=:), allocatable :: name, data
+    end type added_t
+
     type, public, extends(editable_t) :: odt_t
         !! An OpenDocument text: the common model with the package and its
         !! content and styles XML.
@@ -79,6 +84,8 @@ module fortodf_text
         character(len=128), allocatable :: cell_style_names(:)
         ! content.xml (1) and styles.xml (2) changed by edits, saved anew
         logical :: edited(2) = .false.
+        ! parts edits added, saved with the package and listed in its manifest
+        type(added_t), allocatable :: added(:)
     contains
         procedure :: image => odt_image
         ! the format-independent edits (fortdoc_edit), in fortodf_editable
@@ -281,6 +288,7 @@ contains
         character(*), intent(in) :: content, styles
         type(status_t), intent(out) :: st
         type(zip_archive_t), allocatable :: zip
+        type(added_t), allocatable :: added(:)
         character(len=:), allocatable :: c, s
         logical :: edited(2)
         ! copies, as the texts may be the model's own
@@ -290,9 +298,11 @@ contains
         if (content /= d%xml(1)%text .or. len(content) /= len(d%xml(1)%text)) edited(1) = .true.
         if (styles /= d%xml(2)%text .or. len(styles) /= len(d%xml(2)%text)) edited(2) = .true.
         allocate (zip, source=d%zip)
+        if (allocated(d%added)) call move_alloc(d%added, added)
         call clear(d)
         d%zip = zip
         d%edited = edited
+        if (allocated(added)) call move_alloc(added, d%added)
         call odt_load(d, c, s, st)
     end subroutine odt_reload
 
@@ -354,6 +364,15 @@ contains
         character(*), intent(in) :: name
         character(len=:), allocatable, intent(out) :: data
         type(status_t), intent(out) :: st
+        integer :: k
+        if (allocated(self%added)) then
+            do k = 1, size(self%added)
+                if (self%added(k)%name /= name) cycle
+                data = self%added(k)%data
+                st = status_t()
+                return
+            end do
+        end if
         call part(self, name, data, st)
     end subroutine odt_image
 

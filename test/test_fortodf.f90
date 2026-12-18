@@ -3,7 +3,7 @@ program test_fortodf
     !! styles through their parents and the default style, a heading, a
     !! bulleted list with its label and indents, spaces collapsed and kept,
     !! a table with a spanned cell, a footnote and the page layout.
-    use iso_fortran_env, only: int8
+    use iso_fortran_env, only: int8, int64
     use fortstd, only: status_t, str_to_bytes, read_file
     use fortzip, only: zip_writer_t, zip_add, zip_finish
     use fortdoc
@@ -84,6 +84,7 @@ program test_fortodf
         "the page layout and the default tab stop")
     call check(.not. d%para_space_max, "LibreOffice adds the spaces between paragraphs")
     call check_editing(bytes)
+    call check_structure_editing(bytes)
     call check_writing(bytes)
     call check_merged_cells()
     call check_symbol_and_display()
@@ -267,11 +268,77 @@ contains
             "undo by an earlier part")
         call e%insert(doc_place_at(e, p, 1), "y" // achar(1) // "z", st)
         call check(st%ok() .and. doc_para_text(e, p) == " yz a  c1", "control characters are left out")
+        n = size(e%body)
         call e%insert(doc_place_at(e, p, 1), achar(12), st)
-        call check(.not. st%ok() .and. doc_para_text(e, p) == " yz a  c1", "a page break is refused for now")
+        call check(st%ok() .and. size(e%body) == n + 1 .and. doc_para_text(e, p) == " " .and. &
+            e%paras(e%blocks(e%body(3))%index)%pp%page_break_before == 1 .and. &
+            doc_para_text(e, e%blocks(e%body(3))%index) == "yz a  c1", "a page break splits the paragraph")
         call e%insert(edit_place_t(p, 0, 0), "x", st, author="Tester")
         call check(.not. st%ok(), "tracked changes are refused for now")
     end subroutine check_editing
+
+    subroutine check_structure_editing(original)
+        !! Lists made and undone, a table with rows added and removed, a
+        !! picture inserted and saved with the package.
+        integer(int8), intent(in) :: original(:)
+        type(odt_t) :: o, back
+        type(status_t) :: st
+        integer :: p, n, t, r
+        integer(int8), allocatable :: png(:)
+        character(len=:), allocatable :: dir
+        dir = "build/test_fortodf_edit"
+        call odt_open(original, o, st)
+        p = o%blocks(o%body(2))%index
+        call o%list(p, p, "number", st)
+        call check(st%ok() .and. o%paras(o%blocks(o%body(2))%index)%label == "1.", "a paragraph made a numbered list")
+        p = o%blocks(o%body(2))%index
+        call o%list(p, p, "bullet", st)
+        call check(st%ok() .and. o%paras(o%blocks(o%body(2))%index)%label == achar(226) // achar(128) // achar(162), &
+            "the list made a bulleted one")
+        p = o%blocks(o%body(2))%index
+        call o%list(p, p, "", st)
+        call check(st%ok() .and. len(lab(o, o%blocks(o%body(2))%index)) == 0 .and. &
+            doc_para_text(o, o%blocks(o%body(2))%index) == "a b  c1", "the paragraph taken out of its list")
+        n = size(o%body)
+        p = o%blocks(o%body(1))%index
+        call o%insert_table(p, 2, 3, st)
+        t = o%blocks(o%body(2))%index
+        call check(st%ok() .and. size(o%body) == n + 1 .and. o%blocks(o%body(2))%kind == BLOCK_TABLE .and. &
+            size(o%tables(t)%rows) == 2 .and. size(o%tables(t)%rows(1)%cells) == 3, "a table of two rows and three columns")
+        p = o%blocks(o%tables(t)%rows(1)%cells(1)%blocks(1))%index
+        call o%insert_row(p, .true., st)
+        t = o%blocks(o%body(2))%index
+        call check(st%ok() .and. size(o%tables(t)%rows) == 3, "a row added below")
+        p = o%blocks(o%tables(t)%rows(2)%cells(1)%blocks(1))%index
+        call o%delete_row(p, st)
+        t = o%blocks(o%body(2))%index
+        call check(st%ok() .and. size(o%tables(t)%rows) == 2, "a row removed")
+        png = [integer(int8) :: -119, 80, 78, 71, 13, 10, 26, 10]
+        p = o%blocks(o%body(1))%index
+        call o%insert_picture(edit_place_t(p, 0, 0), png, "png", 914400_int64, 914400_int64, st)
+        r = o%paras(p)%first_run
+        call check(st%ok() .and. any(o%runs(r:r + o%paras(p)%n_runs - 1)%kind == RUN_IMAGE), "a picture inserted")
+        call o%save(dir // "/structure.odt", st)
+        call odt_open_file(dir // "/structure.odt", back, st)
+        call check(st%ok() .and. doc_diff(o, back) == "", "the edited structure saved and read back")
+        call execute_command_line("cd " // dir // " && unzip -p structure.odt META-INF/manifest.xml | " // &
+            "grep -q 'Pictures/added1.png'", exitstat=n)
+        call check(n == 0, "the added picture listed in the manifest")
+        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        if (n == 0) then
+            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt structure.odt " // &
+                "> /dev/null 2>&1 && grep -q 'Title' structure.txt", exitstat=n)
+            call check(n == 0, "LibreOffice opens the edited structure")
+        end if
+    end subroutine check_structure_editing
+
+    function lab(d, q) result(s)
+        type(odt_t), intent(in) :: d
+        integer, intent(in) :: q
+        character(len=:), allocatable :: s
+        s = ""
+        if (allocated(d%paras(q)%label)) s = d%paras(q)%label
+    end function lab
 
     subroutine check_writing(original)
         !! The model written as a new file reads back as the same model, and

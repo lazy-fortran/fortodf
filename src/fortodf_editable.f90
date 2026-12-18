@@ -17,7 +17,8 @@ submodule (fortodf_text) fortodf_editable
     use fortodf_xmltext, only: encode
     use fortdoc_edit, only: PROP_BOLD, PROP_ITALIC, PROP_UNDERLINE, PROP_STRIKE, PROP_SIZE, PROP_COLOR, &
         PROP_HIGHLIGHT, PROP_FONT, PROP_VALIGN, PARA_ALIGN, PARA_INDENT_LEFT, PARA_INDENT_RIGHT, &
-        PARA_INDENT_FIRST, PARA_SPACE_BEFORE, PARA_SPACE_AFTER, PARA_LINE, doc_run_length
+        PARA_INDENT_FIRST, PARA_SPACE_BEFORE, PARA_SPACE_AFTER, PARA_LINE, doc_run_length, doc_place_index, &
+        doc_place_at
     implicit none
 
     ! places as the walk sees them: run 0 is the paragraph's start, run -1
@@ -33,6 +34,8 @@ submodule (fortodf_text) fortodf_editable
         type(edit_place_t) :: at
         character(len=:), allocatable :: insert, wrap
         type(edit_place_t) :: wrap_from, wrap_to
+        ! the inserted text is markup (a frame), not text to encode
+        logical :: raw = .false.
     end type walk_t
 
     character(*), parameter :: NOT_YET = "not yet supported for OpenDocument texts"
@@ -54,7 +57,7 @@ contains
             return
         end if
         if (index(text, achar(12)) > 0) then
-            st = status_fail(STD_ERR_ARGUMENT, "page breaks are " // NOT_YET)
+            call insert_breaks(d, at, text, st)
             return
         end if
         p = normal(d, at)
@@ -70,6 +73,49 @@ contains
         w%insert = text
         call rewrite(d, p%para, w, st)
     end subroutine odt_e_insert
+
+    subroutine insert_breaks(d, at, text, st)
+        !! Text with page breaks (form feeds): the paragraph split at each,
+        !! the part after it breaking the page before, as OpenDocument has
+        !! page breaks only before paragraphs.
+        class(odt_t), intent(inout) :: d
+        type(edit_place_t), intent(in) :: at
+        character(*), intent(in) :: text
+        type(status_t), intent(out) :: st
+        type(edit_place_t) :: p
+        character(len=:), allocatable :: rest
+        integer :: para, idx, j, k, next, ff
+        p = normal(d, at)
+        if (.not. para_ok(d, p%para, st)) return
+        para = p%para
+        idx = doc_place_index(d, p)
+        rest = text
+        do
+            ff = index(rest, achar(12))
+            if (ff == 0) then
+                if (len(rest) > 0) call d%insert(doc_place_at(d, para, idx), rest, st)
+                return
+            end if
+            if (ff > 1) call d%insert(doc_place_at(d, para, idx), rest(:ff - 1), st)
+            if (.not. st%ok()) return
+            idx = idx + ff - 1
+            k = d%paras(para)%part
+            call d%split(doc_place_at(d, para, idx), st)
+            if (.not. st%ok()) return
+            ! the new paragraph: the first after the split one's element (in
+            ! a list, in the next item)
+            next = d%xml(k)%nodes(d%paras(para)%node)%close_hi
+            do j = para + 1, d%n_paras
+                if (d%paras(j)%part == k .and. d%xml(k)%nodes(d%paras(j)%node)%open_lo > next) exit
+            end do
+            if (j > d%n_paras) return
+            para = j
+            call set_para_attr(d, para, "fo:break-before", "page", st)
+            if (.not. st%ok()) return
+            idx = 0
+            rest = rest(ff + 1:)
+        end do
+    end subroutine insert_breaks
 
     module subroutine odt_e_delete(d, from, to, st, author)
         !! Across paragraphs the first keeps its start and the last its end,
@@ -251,11 +297,8 @@ contains
         integer, intent(in) :: para, prop
         character(*), intent(in) :: value
         type(status_t), intent(out) :: st
-        integer :: k, cur, level
-        character(len=:), allocatable :: qname, v, parent, children, name, style_xml
-        type(xml_patch_t), allocatable :: patches(:)
+        character(len=:), allocatable :: qname, v
         if (.not. para_ok(d, para, st)) return
-        k = d%paras(para)%part
         select case (prop)
         case (PARA_ALIGN)
             qname = "fo:text-align"
@@ -289,6 +332,21 @@ contains
             v = ""
             if (len(value) > 0) v = num_text(real_of(value)) // "pt"
         end if
+        call set_para_attr(d, para, qname, v, st)
+    end subroutine odt_e_para_prop
+
+    subroutine set_para_attr(d, para, qname, v, st)
+        !! A new automatic paragraph style: the paragraph's own one with
+        !! attribute qname of its paragraph properties set to v ("" removes
+        !! it), on the same parent.
+        class(odt_t), intent(inout) :: d
+        integer, intent(in) :: para
+        character(*), intent(in) :: qname, v
+        type(status_t), intent(out) :: st
+        integer :: k, cur, level
+        character(len=:), allocatable :: parent, children, name, style_xml
+        type(xml_patch_t), allocatable :: patches(:)
+        k = d%paras(para)%part
         parent = ""
         children = ""
         cur = style_of(d, "paragraph", attr(d, k, d%paras(para)%node, "text:style-name"))
@@ -307,14 +365,75 @@ contains
         level = -1
         patches = [patches, retag(d, para, name, level)]
         call commit(d, k, patches, st)
-    end subroutine odt_e_para_prop
+    end subroutine set_para_attr
 
     module subroutine odt_e_list(d, first, last, kind, st)
+        !! Paragraphs first..last made a list of their own ("bullet" or
+        !! "number"), or a list's style changed, or ("") taken out of their
+        !! lists, which keep their other items.
         class(odt_t), intent(inout) :: d
         integer, intent(in) :: first, last
         character(*), intent(in) :: kind
         type(status_t), intent(out) :: st
-        st = status_fail(STD_ERR_ARGUMENT, "lists are " // NOT_YET)
+        type(xml_patch_t), allocatable :: patches(:)
+        character(len=:), allocatable :: name, style_xml, items
+        integer :: k, p, lst, a, b
+        if (.not. para_ok(d, first, st)) return
+        if (.not. para_ok(d, last, st)) return
+        k = d%paras(first)%part
+        allocate (patches(0))
+        associate (x => d%xml(k))
+            lst = outer_list(x, d%paras(first)%node)
+            if (kind == "") then
+                if (lst == 0) return
+                ! each list that holds a selected paragraph, rebuilt
+                do p = first, last
+                    if (d%paras(p)%part /= k) cycle
+                    lst = outer_list(x, d%paras(p)%node)
+                    if (lst == 0) cycle
+                    if (any(patches(:)%lo == x%nodes(lst)%open_lo)) cycle
+                    patches = [patches, unlisted(d, k, lst, first, last)]
+                end do
+                call commit(d, k, patches, st)
+                return
+            end if
+            if (kind /= "bullet" .and. kind /= "number") then
+                st = status_fail(STD_ERR_ARGUMENT, "no list kind " // kind)
+                return
+            end if
+            call auto_list(d, k, kind, name, style_xml)
+            if (len(style_xml) > 0) call add_style_patch(d, k, style_xml, patches)
+            if (lst > 0) then
+                ! already a list: its style changed
+                patches = [patches, patch_of(x%nodes(lst)%open_lo, x%nodes(lst)%open_hi, &
+                    set_attr(open_tag(x, lst), "text:style-name", name))]
+                call commit(d, k, patches, st)
+                return
+            end if
+            a = d%paras(first)%node
+            b = d%paras(last)%node
+            if (x%nodes(a)%parent /= x%nodes(b)%parent) then
+                st = status_fail(STD_ERR_ARGUMENT, "paragraphs in different elements cannot form a list")
+                return
+            end if
+            items = ""
+            p = a
+            do while (p > 0)
+                if (x%nodes(p)%kind == XML_ELEMENT) then
+                    if (xml_local(x, p) /= "p" .and. xml_local(x, p) /= "h") then
+                        st = status_fail(STD_ERR_ARGUMENT, "only paragraphs form a list")
+                        return
+                    end if
+                    items = items // "<text:list-item>" // x%text(x%nodes(p)%open_lo:x%nodes(p)%close_hi) // &
+                        "</text:list-item>"
+                end if
+                if (p == b) exit
+                p = x%nodes(p)%next
+            end do
+            patches = [patches, patch_of(x%nodes(a)%open_lo, x%nodes(b)%close_hi, &
+                '<text:list text:style-name="' // name // '">' // items // "</text:list>")]
+        end associate
+        call commit(d, k, patches, st)
     end subroutine odt_e_list
 
     module subroutine odt_e_review(d, accept, first, last, st)
@@ -326,51 +445,194 @@ contains
     end subroutine odt_e_review
 
     module subroutine odt_e_insert_picture(d, at, bytes, ext, cx, cy, st)
+        !! The picture stored as a new part under Pictures/ and shown in the
+        !! line at the place, cx by cy EMU.
         class(odt_t), intent(inout) :: d
         type(edit_place_t), intent(in) :: at
         integer(int8), intent(in) :: bytes(:)
         character(*), intent(in) :: ext
         integer(int64), intent(in) :: cx, cy
         type(status_t), intent(out) :: st
-        st = status_fail(STD_ERR_ARGUMENT, "pictures are " // NOT_YET)
+        type(edit_place_t) :: p
+        type(walk_t) :: w
+        type(added_t), allocatable :: grown(:)
+        character(len=:), allocatable :: name, data
+        integer :: n
+        p = normal(d, at)
+        if (.not. para_ok(d, p%para, st)) return
+        n = 0
+        if (allocated(d%added)) n = size(d%added)
+        name = "Pictures/added" // num_text(real(n + 1)) // "." // ext
+        allocate (character(len=size(bytes)) :: data)
+        if (size(bytes) > 0) data = transfer(bytes, data)
+        allocate (grown(n + 1))
+        if (n > 0) grown(1:n) = d%added
+        grown(n + 1)%name = name
+        grown(n + 1)%data = data
+        call move_alloc(grown, d%added)
+        w = whole()
+        w%at = p
+        w%raw = .true.
+        w%insert = '<draw:frame text:anchor-type="as-char" svg:width="' // num_text(real(cx) / 12700.0) // &
+            'pt" svg:height="' // num_text(real(cy) / 12700.0) // 'pt"><draw:image xlink:href="' // name // &
+            '" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>'
+        call rewrite(d, p%para, w, st)
     end subroutine odt_e_insert_picture
 
     module subroutine odt_e_insert_table(d, para, rows, cols, st)
+        !! A table of rows by cols empty cells with thin borders after the
+        !! paragraph; a paragraph follows it where nothing would.
         class(odt_t), intent(inout) :: d
         integer, intent(in) :: para, rows, cols
         type(status_t), intent(out) :: st
-        st = status_fail(STD_ERR_ARGUMENT, "tables are " // NOT_YET)
+        type(xml_patch_t), allocatable :: patches(:)
+        character(len=:), allocatable :: name, style_xml, row, t
+        integer :: k, pe, r, c, n
+        if (.not. para_ok(d, para, st)) return
+        if (rows < 1 .or. cols < 1) then
+            st = status_fail(STD_ERR_ARGUMENT, "a table needs rows and columns")
+            return
+        end if
+        k = d%paras(para)%part
+        pe = d%paras(para)%node
+        allocate (patches(0))
+        call auto_style(d, k, "table-cell", "", '<style:table-cell-properties fo:padding="0.049cm" ' // &
+            'fo:border="0.5pt solid #000000"/>', name, style_xml)
+        if (len(style_xml) > 0) call add_style_patch(d, k, style_xml, patches)
+        row = "<table:table-row>"
+        do c = 1, cols
+            row = row // '<table:table-cell table:style-name="' // name // '" office:value-type="string"><text:p/>' // &
+                '</table:table-cell>'
+        end do
+        row = row // "</table:table-row>"
+        n = 1
+        do while (index(d%xml(k)%text, 'table:name="Table' // num_text(real(n)) // '"') > 0)
+            n = n + 1
+        end do
+        t = '<table:table table:name="Table' // num_text(real(n)) // '"><table:table-column ' // &
+            'table:number-columns-repeated="' // num_text(real(cols)) // '"/>'
+        do r = 1, rows
+            t = t // row
+        end do
+        t = t // "</table:table>"
+        associate (x => d%xml(k))
+            if (next_element(x, pe) == 0) t = t // "<text:p/>"
+            patches = [patches, patch_of(x%nodes(pe)%close_hi + 1, x%nodes(pe)%close_hi, t)]
+        end associate
+        call commit(d, k, patches, st)
     end subroutine odt_e_insert_table
 
     module subroutine odt_e_insert_row(d, para, below, st)
+        !! An empty row above or below the row that holds the paragraph, with
+        !! the cells' styles and spans; cells covered by a span above take
+        !! their place as plain cells.
         class(odt_t), intent(inout) :: d
         integer, intent(in) :: para
         logical, intent(in) :: below
         type(status_t), intent(out) :: st
-        st = status_fail(STD_ERR_ARGUMENT, "tables are " // NOT_YET)
+        type(xml_patch_t) :: patch(1)
+        character(len=:), allocatable :: row, tag
+        integer :: k, tr, c, p
+        if (.not. para_ok(d, para, st)) return
+        k = d%paras(para)%part
+        associate (x => d%xml(k))
+            tr = ancestor(x, d%paras(para)%node, "table-row")
+            if (tr == 0) then
+                st = status_fail(STD_ERR_ARGUMENT, "the paragraph is in no table")
+                return
+            end if
+            row = without_ids(open_tag(x, tr))
+            c = x%nodes(tr)%first
+            do while (c > 0)
+                if (x%nodes(c)%kind == XML_ELEMENT) then
+                    if (xml_local(x, c) == "table-cell") then
+                        tag = without_attr(without_ids(open_tag(x, c)), "table:number-rows-spanned")
+                        p = first_paragraph(x, c)
+                        row = row // tag
+                        if (p > 0) then
+                            row = row // without_ids(open_tag(x, p)) // close_tag(x, p)
+                        else
+                            row = row // "<text:p/>"
+                        end if
+                        row = row // close_tag(x, c)
+                    else if (xml_local(x, c) == "covered-table-cell") then
+                        row = row // '<table:table-cell office:value-type="string"><text:p/></table:table-cell>'
+                    end if
+                end if
+                c = x%nodes(c)%next
+            end do
+            row = row // close_tag(x, tr)
+            if (below) then
+                patch(1) = patch_of(x%nodes(tr)%close_hi + 1, x%nodes(tr)%close_hi, row)
+            else
+                patch(1) = patch_of(x%nodes(tr)%open_lo, x%nodes(tr)%open_lo - 1, row)
+            end if
+        end associate
+        call commit(d, k, patch, st)
     end subroutine odt_e_insert_row
 
     module subroutine odt_e_delete_row(d, para, st)
+        !! The row that holds the paragraph removed; the table with its last
+        !! row.
         class(odt_t), intent(inout) :: d
         integer, intent(in) :: para
         type(status_t), intent(out) :: st
-        st = status_fail(STD_ERR_ARGUMENT, "tables are " // NOT_YET)
+        type(xml_patch_t) :: patch(1)
+        integer :: k, tr, tb, n, c
+        if (.not. para_ok(d, para, st)) return
+        k = d%paras(para)%part
+        associate (x => d%xml(k))
+            tr = ancestor(x, d%paras(para)%node, "table-row")
+            tb = ancestor(x, d%paras(para)%node, "table")
+            if (tr == 0 .or. tb == 0) then
+                st = status_fail(STD_ERR_ARGUMENT, "the paragraph is in no table")
+                return
+            end if
+            n = 0
+            do c = tb + 1, x%n
+                if (c > x%nodes(tb)%close_hi) exit
+                if (x%nodes(c)%kind /= XML_ELEMENT) cycle
+                if (x%nodes(c)%open_lo > x%nodes(tb)%close_hi) exit
+                if (xml_local(x, c) == "table-row" .and. ancestor(x, c, "table") == tb) n = n + 1
+            end do
+            if (n <= 1) then
+                patch(1) = patch_of(x%nodes(tb)%open_lo, x%nodes(tb)%close_hi, "")
+            else
+                patch(1) = patch_of(x%nodes(tr)%open_lo, x%nodes(tr)%close_hi, "")
+            end if
+        end associate
+        call commit(d, k, patch, st)
     end subroutine odt_e_delete_row
 
     module subroutine odt_e_save(d, path, st)
-        !! Edited parts deflated anew, every other entry copied as read (the
-        !! mimetype first and stored, as ODF requires).
+        !! Edited parts deflated anew, added ones with them and in the
+        !! manifest, every other entry copied as read (the mimetype first and
+        !! stored, as ODF requires).
         class(odt_t), intent(in) :: d
         character(*), intent(in) :: path
         type(status_t), intent(out) :: st
         type(zip_writer_t) :: w
         integer(int8), allocatable :: bytes(:)
-        integer :: k, zst
+        character(len=:), allocatable :: manifest, entries
+        integer :: k, zst, j, n_added
+        n_added = 0
+        if (allocated(d%added)) n_added = size(d%added)
         do k = 1, d%zip%n
             if (d%zip%entries(k)%name == "content.xml" .and. d%edited(1)) then
                 call zip_add(w, "content.xml", str_to_bytes(d%xml(1)%text))
             else if (d%zip%entries(k)%name == "styles.xml" .and. d%edited(2)) then
                 call zip_add(w, "styles.xml", str_to_bytes(d%xml(2)%text))
+            else if (d%zip%entries(k)%name == "META-INF/manifest.xml" .and. n_added > 0) then
+                call part(d, "META-INF/manifest.xml", manifest, st)
+                entries = ""
+                do j = 1, n_added
+                    entries = entries // '<manifest:file-entry manifest:full-path="' // d%added(j)%name // &
+                        '" manifest:media-type="image/' // d%added(j)%name(index(d%added(j)%name, ".", back=.true.) + &
+                        1:) // '"/>'
+                end do
+                j = index(manifest, "</manifest:manifest>", back=.true.)
+                if (j > 0) manifest = manifest(:j - 1) // entries // manifest(j:)
+                call zip_add(w, "META-INF/manifest.xml", str_to_bytes(manifest))
             else
                 call zip_copy(w, d%zip, k, zst)
                 if (zst /= ZIP_OK) then
@@ -378,6 +640,9 @@ contains
                     return
                 end if
             end if
+        end do
+        do j = 1, n_added
+            call zip_add(w, d%added(j)%name, str_to_bytes(d%added(j)%data))
         end do
         if (allocated(d%zip%comment)) then
             call zip_finish(w, bytes, d%zip%comment)
@@ -479,7 +744,7 @@ contains
         k = d%paras(para)%part
         call walk_inline(d, para, k, d%paras(para)%node, w, b)
         ! text typed into a paragraph without runs
-        if (allocated(w%insert) .and. d%paras(para)%n_runs == 0) call b%add(encode(w%insert, prefix_of(d, k)))
+        if (allocated(w%insert) .and. d%paras(para)%n_runs == 0) call b%add(inserted(w, prefix_of(d, k)))
         s = b%str()
     end function walked
 
@@ -546,9 +811,9 @@ contains
             if (element) then
                 raw = d%xml(d%runs(r)%part)%text(d%xml(d%runs(r)%part)%nodes(d%runs(r)%node)%open_lo: &
                     end_of(d%xml(d%runs(r)%part), d%runs(r)%node))
-                if (at == 0) s = s // encode(ins, tp)
+                if (at == 0) s = s // inserted(w, tp)
                 if (hi > lo) s = s // wrapped(raw, r, w, lo, hi, n, tp)
-                if (at == 1) s = s // encode(ins, tp)
+                if (at == 1) s = s // inserted(w, tp)
             else if (allocated(w%wrap)) then
                 wlo = max(lo, bound(w%wrap_from, r, n))
                 whi = min(hi, bound(w%wrap_to, r, n))
@@ -558,6 +823,8 @@ contains
                 else
                     s = s // encode(text(lo + 1:hi), tp)
                 end if
+            else if (at >= lo .and. at <= hi .and. w%raw) then
+                s = s // encode(text(lo + 1:at), tp) // ins // encode(text(at + 1:hi), tp)
             else if (at >= lo .and. at <= hi) then
                 s = s // encode(text(lo + 1:at) // ins // text(at + 1:hi), tp)
             else
@@ -911,6 +1178,166 @@ contains
     end function rename
 
     ! --- helpers -------------------------------------------------------------
+
+    type(xml_patch_t) function patch_of(lo, hi, text) result(p)
+        !! Bytes lo..hi replaced by text (hi = lo - 1 inserts).
+        integer, intent(in) :: lo, hi
+        character(*), intent(in) :: text
+        p%lo = lo
+        p%hi = hi
+        p%text = text
+    end function patch_of
+
+    function inserted(w, tp) result(s)
+        type(walk_t), intent(in) :: w
+        character(*), intent(in) :: tp
+        character(len=:), allocatable :: s
+        if (w%raw) then
+            s = w%insert
+        else
+            s = encode(w%insert, tp)
+        end if
+    end function inserted
+
+    integer function outer_list(x, e) result(l)
+        !! The outermost text:list that holds element e, 0 if none.
+        type(xml_doc_t), intent(in) :: x
+        integer, intent(in) :: e
+        integer :: p
+        l = 0
+        p = x%nodes(e)%parent
+        do while (p > 0)
+            if (x%nodes(p)%kind == XML_ELEMENT) then
+                if (xml_local(x, p) == "list") l = p
+                if (xml_local(x, p) == "table-cell" .or. xml_local(x, p) == "text-box" .or. &
+                    xml_local(x, p) == "note-body") exit
+            end if
+            p = x%nodes(p)%parent
+        end do
+    end function outer_list
+
+    integer function ancestor(x, e, local) result(a)
+        type(xml_doc_t), intent(in) :: x
+        integer, intent(in) :: e
+        character(*), intent(in) :: local
+        a = x%nodes(e)%parent
+        do while (a > 0)
+            if (x%nodes(a)%kind == XML_ELEMENT) then
+                if (xml_local(x, a) == local) return
+            end if
+            a = x%nodes(a)%parent
+        end do
+    end function ancestor
+
+    integer function next_element(x, e) result(c)
+        type(xml_doc_t), intent(in) :: x
+        integer, intent(in) :: e
+        c = x%nodes(e)%next
+        do while (c > 0)
+            if (x%nodes(c)%kind == XML_ELEMENT) return
+            c = x%nodes(c)%next
+        end do
+    end function next_element
+
+    integer function first_paragraph(x, e) result(p)
+        type(xml_doc_t), intent(in) :: x
+        integer, intent(in) :: e
+        p = x%nodes(e)%first
+        do while (p > 0)
+            if (x%nodes(p)%kind == XML_ELEMENT) then
+                if (xml_local(x, p) == "p" .or. xml_local(x, p) == "h") return
+            end if
+            p = x%nodes(p)%next
+        end do
+    end function first_paragraph
+
+    type(xml_patch_t) function unlisted(d, k, lst, first, last) result(patch)
+        !! List lst rebuilt without the items that hold paragraphs
+        !! first..last: their content stands on its own, the items around
+        !! them stay lists that go on counting.
+        class(odt_t), intent(in) :: d
+        integer, intent(in) :: k, lst, first, last
+        character(len=:), allocatable :: s, open_list
+        logical :: in_list, chosen
+        integer :: c, p, groups
+        associate (x => d%xml(k))
+            s = ""
+            in_list = .false.
+            groups = 0
+            open_list = open_tag(x, lst)
+            c = x%nodes(lst)%first
+            do while (c > 0)
+                if (x%nodes(c)%kind == XML_ELEMENT) then
+                    chosen = .false.
+                    do p = first, last
+                        if (d%paras(p)%part /= k) cycle
+                        if (d%paras(p)%node == c) chosen = .true.
+                        if (ancestor(x, d%paras(p)%node, "list-item") == c) chosen = .true.
+                    end do
+                    if (chosen) then
+                        if (in_list) s = s // close_tag(x, lst)
+                        in_list = .false.
+                        if (x%nodes(c)%close_lo > x%nodes(c)%open_hi + 1) &
+                            s = s // x%text(x%nodes(c)%open_hi + 1:x%nodes(c)%close_lo - 1)
+                    else
+                        if (.not. in_list) then
+                            groups = groups + 1
+                            if (groups == 1) then
+                                s = s // open_list
+                            else
+                                s = s // set_attr(without_ids(open_list), "text:continue-numbering", "true")
+                            end if
+                        end if
+                        in_list = .true.
+                        s = s // x%text(x%nodes(c)%open_lo:end_of(x, c))
+                    end if
+                end if
+                c = x%nodes(c)%next
+            end do
+            if (in_list) s = s // close_tag(x, lst)
+            patch%lo = x%nodes(lst)%open_lo
+            patch%hi = x%nodes(lst)%close_hi
+            patch%text = s
+        end associate
+    end function unlisted
+
+    subroutine auto_list(d, k, kind, name, style_xml)
+        !! An automatic list style of bullets or of numbers 1., 2., ... with
+        !! the label at 0.635 cm and the text at 1.27 cm, as LibreOffice's.
+        class(odt_t), intent(in) :: d
+        integer, intent(in) :: k
+        character(*), intent(in) :: kind
+        character(len=:), allocatable, intent(out) :: name, style_xml
+        character(len=:), allocatable :: level, props
+        integer :: n
+        props = '<style:list-level-properties text:list-level-position-and-space-mode="label-alignment">' // &
+            '<style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position=' // &
+            '"1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties>'
+        if (kind == "bullet") then
+            level = '<text:list-level-style-bullet text:level="1" text:bullet-char="' // achar(226) // achar(128) // &
+                achar(162) // '">' // props // '</text:list-level-style-bullet>'
+        else
+            level = '<text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1">' // &
+                props // '</text:list-level-style-number>'
+        end if
+        style_xml = ""
+        do n = 1, d%n_styles
+            if (d%styles(n)%doc /= k) cycle
+            if (xml_local(d%xml(k), d%styles(n)%node) /= "list-style") cycle
+            if (.not. in_automatic(d, n)) cycle
+            if (own_children(d, n) == level) then
+                name = trim(d%styles(n)%name)
+                return
+            end if
+        end do
+        n = 1
+        do
+            name = "L" // num_text(real(n))
+            if (all(d%styles(1:d%n_styles)%name /= name)) exit
+            n = n + 1
+        end do
+        style_xml = '<text:list-style style:name="' // name // '">' // level // '</text:list-style>'
+    end subroutine auto_list
 
     subroutine commit(d, k, patches, st)
         !! The patches applied to part k and the model read again.
