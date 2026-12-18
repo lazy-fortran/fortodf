@@ -448,6 +448,9 @@ contains
             a = a // ' fo:background-color="' // hex(r%highlight) // '"'
         else if (r%shade /= UNSET .and. r%shade >= 0) then
             a = a // ' fo:background-color="' // hex(r%shade) // '"'
+        else
+            ! none, also where the paragraph's mark has one
+            a = a // ' fo:background-color="transparent"'
         end if
         select case (r%valign)
         case (VALIGN_SUPER)
