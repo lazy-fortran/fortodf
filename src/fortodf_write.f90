@@ -331,14 +331,18 @@ contains
                     if (src(1:2) == "./") src = src(3:)
                 end if
                 call d%image(src, data, st)
-                if (.not. st%ok()) return
-                dot = index(src, ".", back=.true.)
-                ext = "png"
-                if (dot > index(src, "/", back=.true.)) ext = src(dot + 1:)
-                w%n_pictures = w%n_pictures + 1
-                name = "Pictures/image" // itoa(w%n_pictures) // "." // ext
-                call zip_add(w%zip, name, str_to_bytes(data))
-                call w%pictures_manifest%add(entry(name, "image/" // ext))
+                if (st%ok()) then
+                    dot = index(src, ".", back=.true.)
+                    ext = "png"
+                    if (dot > index(src, "/", back=.true.)) ext = src(dot + 1:)
+                    w%n_pictures = w%n_pictures + 1
+                    name = "Pictures/image" // itoa(w%n_pictures) // "." // ext
+                    call zip_add(w%zip, name, str_to_bytes(data))
+                    call w%pictures_manifest%add(entry(name, "image/" // ext))
+                else
+                    ! a picture the original lacks: its reference, as it was
+                    name = xml_escape(src, attribute=.true.)
+                end if
                 content = '<draw:image xlink:href="' // name // &
                     '" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>'
             else
