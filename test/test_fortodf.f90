@@ -480,7 +480,39 @@ contains
         same = st%ok() .and. back%n_paras == size(LABELS)
         if (same) same = doc_diff(m, back) == ""
         call check(same, "list labels written exactly")
+        call check_nested_written()
     end subroutine check_labels_written
+
+    subroutine check_nested_written()
+        !! A list with a second level comes back nested, labels and levels
+        !! as they were.
+        character(len=4), parameter :: LABELS(5) = [character(len=4) :: "1.", "a)", "b)", "2.", "c)"]
+        integer, parameter :: LEVELS(5) = [0, 1, 1, 0, 1]
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        integer :: p, r, k
+        logical :: same
+        allocate (m%body(0), m%sections(1))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        do k = 1, size(LABELS)
+            p = doc_add_para(m, pprops_t(ind_left=720 * (LEVELS(k) + 1), ind_first=-360, ilvl=LEVELS(k)), rprops_t())
+            m%paras(p)%label = trim(LABELS(k))
+            m%paras(p)%list = 1
+            r = doc_add_run(m, RUN_TEXT, "item", rprops_t())
+            m%paras(p)%n_runs = 1
+            call doc_add_block(m, BLOCK_PARA, p, m%body)
+        end do
+        call odt_write(m, "build/test_fortodf_edit/nested.odt", st)
+        call odt_open_file("build/test_fortodf_edit/nested.odt", back, st)
+        same = st%ok() .and. back%n_paras == size(LABELS)
+        if (same) same = doc_diff(m, back) == "" .and. all(back%paras(1:5)%pp%ilvl == LEVELS)
+        call check(same, "a nested list written with its levels and labels")
+        call execute_command_line("cd build/test_fortodf_edit && unzip -p nested.odt content.xml | " // &
+            "grep -q '</text:p><text:list><text:list-item'", exitstat=k)
+        call check(k == 0, "the second level a list inside the first level's item")
+    end subroutine check_nested_written
 
     subroutine check_page_break_written()
         !! A page break ending a paragraph is written as one before the next.

@@ -96,8 +96,7 @@ contains
         type(writer_t), intent(inout) :: w
         integer, intent(in) :: list(:)
         type(builder_t), intent(inout) :: b
-        integer :: k, p, j
-        character(len=:), allocatable :: lstyle
+        integer :: k
         ! a page break that ends a paragraph: ODF breaks before the next one
         integer :: brk
         brk = BREAK_NONE
@@ -109,25 +108,7 @@ contains
                     brk = BREAK_NONE
                     k = k + 1
                 else if (labelled(d, blk%index)) then
-                    ! paragraphs of one list labelled alike; each item states
-                    ! its number, so the labels are the model's whatever
-                    ! interrupts or nests the list
-                    p = blk%index
-                    lstyle = list_style(d, w, p)
-                    call b%add('<text:list text:style-name="' // lstyle // '">')
-                    j = k
-                    do while (j <= size(list))
-                        if (d%blocks(list(j))%kind /= BLOCK_PARA) exit
-                        if (.not. labelled(d, d%blocks(list(j))%index)) exit
-                        if (d%paras(d%blocks(list(j))%index)%list /= d%paras(p)%list) exit
-                        if (list_style(d, w, d%blocks(list(j))%index) /= lstyle) exit
-                        call b%add('<text:list-item' // start_value(d%paras(d%blocks(list(j))%index)%label) // '>')
-                        call paragraph(d, w, d%blocks(list(j))%index, b, brk)
-                        call b%add('</text:list-item>')
-                        j = j + 1
-                    end do
-                    call b%add('</text:list>')
-                    k = j
+                    call nested_list(d, w, list, k, b, brk)
                 else
                     call paragraph(d, w, blk%index, b, brk)
                     k = k + 1
@@ -135,6 +116,84 @@ contains
             end associate
         end do
     end subroutine blocks
+
+    recursive subroutine nested_list(d, w, list, k, b, brk)
+        !! The paragraphs of one list from block k on, nested by their
+        !! levels, with one list style whose levels label as the first
+        !! paragraph of each level is labelled; each item states its number,
+        !! so the labels are the model's whatever interrupts the list. k ends
+        !! after the list.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: list(:)
+        integer, intent(inout) :: k
+        type(builder_t), intent(inout) :: b
+        integer, intent(inout) :: brk
+        character(len=:), allocatable :: levels(:), lstyle, all_levels
+        integer :: j, p, l, depth, last, first_list
+        allocate (character(len=4096) :: levels(0:9))
+        levels = ""
+        ! the list's extent: its paragraphs whose level labels alike
+        p = d%blocks(list(k))%index
+        first_list = d%paras(p)%list
+        last = k
+        do j = k, size(list)
+            if (d%blocks(list(j))%kind /= BLOCK_PARA) exit
+            p = d%blocks(list(j))%index
+            if (.not. labelled(d, p)) exit
+            if (d%paras(p)%list /= first_list) exit
+            l = level_of(d, p)
+            if (len_trim(levels(l)) == 0) then
+                levels(l) = level_style(d, p, l)
+            else if (trim(levels(l)) /= level_style(d, p, l)) then
+                exit
+            end if
+            last = j
+        end do
+        all_levels = ""
+        do l = 0, 9
+            all_levels = all_levels // trim(levels(l))
+        end do
+        lstyle = auto_style(w, "list", "L", all_levels)
+        call b%add('<text:list text:style-name="' // lstyle // '">')
+        depth = 0
+        do j = k, last
+            p = d%blocks(list(j))%index
+            l = level_of(d, p) + 1
+            if (depth >= l) then
+                call b%add('</text:list-item>')
+                do while (depth > l)
+                    call b%add('</text:list></text:list-item>')
+                    depth = depth - 1
+                end do
+            else
+                ! deeper: lists in the item, items without a paragraph between
+                do while (depth < l - 1)
+                    if (depth > 0) call b%add('<text:list>')
+                    call b%add('<text:list-item>')
+                    depth = depth + 1
+                end do
+                if (depth > 0) call b%add('<text:list>')
+                depth = l
+            end if
+            call b%add('<text:list-item' // start_value(d%paras(p)%label) // '>')
+            call paragraph(d, w, p, b, brk)
+        end do
+        call b%add('</text:list-item>')
+        do while (depth > 1)
+            call b%add('</text:list></text:list-item>')
+            depth = depth - 1
+        end do
+        call b%add('</text:list>')
+        k = last + 1
+    end subroutine nested_list
+
+    integer function level_of(d, p) result(l)
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: p
+        l = 0
+        if (d%paras(p)%pp%ilvl /= UNSET) l = max(0, min(9, d%paras(p)%pp%ilvl))
+    end function level_of
 
     logical function labelled(d, p)
         class(document_t), intent(in) :: d
@@ -519,24 +578,23 @@ contains
         end do
     end function cell_props
 
-    function list_style(d, w, p) result(name)
-        !! A one-level list style that labels paragraphs as p is labelled:
-        !! its bullet, or its number's format with the text around it (a
-        !! label "1.4" is the number 4 after the text "1.").
+    function level_style(d, p, l) result(level)
+        !! List level l (from 0) labelling as paragraph p is labelled: its
+        !! bullet, or its number's format with the text around it (a label
+        !! "1.4" is the number 4 after the text "1.").
         class(document_t), intent(in) :: d
-        type(writer_t), intent(inout) :: w
-        integer, intent(in) :: p
-        character(len=:), allocatable :: name, level, fmt, before, after
+        integer, intent(in) :: p, l
+        character(len=:), allocatable :: level, fmt, before, after
         integer :: lo, hi, v
         call parse_label(d%paras(p)%label, fmt, lo, hi, v)
         if (len(fmt) > 0) then
             before = d%paras(p)%label(:lo - 1)
             after = d%paras(p)%label(hi + 1:)
-            level = '<text:list-level-style-number text:level="1" style:num-format="' // fmt // '"' // &
+            level = '<text:list-level-style-number text:level="' // itoa(l + 1) // '" style:num-format="' // fmt // '"' // &
                 ' style:num-prefix="' // xml_escape(before, attribute=.true.) // '" style:num-suffix="' // &
                 xml_escape(after, attribute=.true.) // '">'
         else
-            level = '<text:list-level-style-bullet text:level="1" text:bullet-char="' // &
+            level = '<text:list-level-style-bullet text:level="' // itoa(l + 1) // '" text:bullet-char="' // &
                 xml_escape(first_char(d%paras(p)%label), attribute=.true.) // '">'
         end if
         level = level // '<style:list-level-properties text:list-level-position-and-space-mode="label-alignment">' // &
@@ -548,8 +606,7 @@ contains
         else
             level = level // '</text:list-level-style-bullet>'
         end if
-        name = auto_style(w, "list", "L", level)
-    end function list_style
+    end function level_style
 
     subroutine parse_label(label, fmt, lo, hi, v)
         !! A numbered label's number: its format ("1", "a", "A", "i", "I",
