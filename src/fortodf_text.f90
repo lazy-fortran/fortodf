@@ -99,6 +99,14 @@ module fortodf_text
         ! the comment whose range is being read, and the names of the
         ! comments' ranges by comment
         integer :: comment_now = 0
+        ! sections while reading the body: the last that starts a page, the
+        ! body's size where the current one starts, whether a text:section
+        ! is being read or has just ended
+        integer :: page_section = 1, section_start = 0
+        logical :: in_body = .false., in_section = .false., after_section = .false.
+        ! the section of each master page, by its style
+        type(section_t), allocatable :: masters(:)
+        logical, allocatable :: master_read(:)
         character(len=64), allocatable :: comment_names(:)
         character(len=64) :: author_now = ""
     contains
@@ -294,8 +302,16 @@ contains
             return
         end if
         call regions_of(d, find(d, 1, office_text, N_TEXT, "tracked-changes"))
+        d%in_body = .true.
         call blocks_of(d, 1, office_text, d%body, 0)
+        d%in_body = .false.
         d%sections(size(d%sections))%last_block = size(d%body)
+        ! even pages have their own headers where a page style the body
+        ! uses gives them
+        do k = 1, size(d%sections)
+            if (size(d%sections(k)%even_header_blocks) + size(d%sections(k)%even_footer_blocks) > 0) &
+                d%even_odd = .true.
+        end do
     end subroutine odt_load
 
     subroutine odt_reload(d, content, styles, st)
@@ -1027,13 +1043,41 @@ contains
     ! --- pages ---------------------------------------------------------------
 
     subroutine page_setup(d)
-        !! The section of the master page "Standard" (else the first): its
-        !! page layout, columns, header and footer.
+        !! The first section, of the master page "Standard" (else the first),
+        !! and the sections of all master pages, read before the body so that
+        !! the body's paragraphs keep their numbers whatever pages it uses.
         type(odt_t), intent(inout) :: d
         type(section_t) :: s
+        integer :: k, j, m
+        allocate (d%masters(d%n_styles), d%master_read(d%n_styles))
+        d%master_read = .false.
+        m = style_of(d, "master-page", "Standard")
+        do j = 1, d%n_styles
+            if (trim(d%styles(j)%family) /= "master-page") cycle
+            call master_section(d, j, d%masters(j))
+            d%master_read(j) = .true.
+            if (m == 0) m = j
+        end do
+        if (m > 0) then
+            s = d%masters(m)
+        else
+            call master_section(d, 0, s)
+        end if
+        k = doc_add_section(d, s)
+        d%page_section = k
+        d%section_start = 0
+    end subroutine page_setup
+
+    subroutine master_section(d, m0, s)
+        !! The section of master page m0 (0: "Standard", else the first): its
+        !! page layout, columns, headers and footers.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: m0
+        type(section_t), intent(out) :: s
         integer :: m, pl, k, c, hs, j
         integer :: head_h, foot_h, mt, mb
-        m = style_of(d, "master-page", "Standard")
+        m = m0
+        if (m == 0) m = style_of(d, "master-page", "Standard")
         if (m == 0) then
             do j = 1, d%n_styles
                 if (trim(d%styles(j)%family) == "master-page") then
@@ -1090,7 +1134,6 @@ contains
             if (c > 0 .and. head_h > 0) call blocks_of(d, k, c, s%even_header_blocks, 0)
             j = variant(k, m, "footer-left")
             if (j > 0 .and. foot_h > 0) call blocks_of(d, k, j, s%even_footer_blocks, 0)
-            d%even_odd = (c > 0 .and. head_h > 0) .or. (j > 0 .and. foot_h > 0)
             c = variant(k, m, "header-first")
             if (c > 0 .and. head_h > 0) call blocks_of(d, k, c, s%first_header_blocks, 0)
             j = variant(k, m, "footer-first")
@@ -1105,7 +1148,6 @@ contains
         s%footer = mb
         s%top = mt + head_h
         s%bottom = mb + foot_h
-        k = doc_add_section(d, s)
     contains
         integer function variant(k, m, name) result(c)
             !! A master page's header or footer variant (also LibreOffice's
@@ -1118,7 +1160,92 @@ contains
                 if (attr(d, k, c, "style:display") == "false") c = 0
             end if
         end function variant
-    end subroutine page_setup
+    end subroutine master_section
+
+    subroutine section_turn(d, k, c)
+        !! Before body block c: a new page section where its style names a
+        !! master page, or a section going on with the page's after a
+        !! text:section.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: k, c
+        type(section_t) :: s
+        integer :: j, m, n, e
+        m = 0
+        j = 0
+        ! a list's first paragraph
+        e = c
+        do while (is(d, k, e, N_TEXT, "list") .or. is(d, k, e, N_TEXT, "list-item") .or. &
+            is(d, k, e, N_TEXT, "list-header"))
+            e = d%xml(k)%nodes(e)%first
+            do while (e > 0)
+                if (d%xml(k)%nodes(e)%kind == XML_ELEMENT) exit
+                e = d%xml(k)%nodes(e)%next
+            end do
+            if (e == 0) exit
+        end do
+        if (e == 0) then
+            continue
+        else if (is(d, k, e, N_TEXT, "p") .or. is(d, k, e, N_TEXT, "h")) then
+            j = style_of(d, "paragraph", attr(d, k, e, "text:style-name"))
+        else if (is(d, k, e, N_TABLE, "table")) then
+            j = style_of(d, "table", attr(d, k, c, "table:style-name"))
+        end if
+        if (j > 0) then
+            if (len_trim(d%styles(j)%master) > 0) m = style_of(d, "master-page", trim(d%styles(j)%master))
+        end if
+        n = size(d%sections)
+        if (m > 0) then
+            if (m > size(d%master_read)) return
+            if (.not. d%master_read(m)) return
+            s = d%masters(m)
+            if (size(d%body) > d%section_start) then
+                d%sections(n)%last_block = size(d%body)
+                n = doc_add_section(d, s)
+                d%section_start = size(d%body)
+            else
+                s%start = d%sections(n)%start
+                d%sections(n) = s
+            end if
+            d%page_section = n
+            d%after_section = .false.
+        else if (d%after_section) then
+            call continuous(d, d%sections(d%page_section)%columns)
+            d%after_section = .false.
+        end if
+    end subroutine section_turn
+
+    subroutine continuous(d, columns)
+        !! A section that goes on on the page of the last page section, with
+        !! its own columns.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: columns
+        type(section_t) :: s
+        integer :: n
+        n = size(d%sections)
+        if (size(d%body) > d%section_start) then
+            d%sections(n)%last_block = size(d%body)
+            s = d%sections(d%page_section)
+            s%start = "continuous"
+            s%columns = columns
+            n = doc_add_section(d, s)
+            d%section_start = size(d%body)
+        else
+            d%sections(n)%columns = columns
+        end if
+    end subroutine continuous
+
+    integer function section_columns(d, k, c) result(n)
+        !! The columns of text:section c's style (1 without).
+        type(odt_t), intent(in) :: d
+        integer, intent(in) :: k, c
+        integer :: j, e
+        n = 1
+        j = style_of(d, "section", attr(d, k, c, "text:style-name"))
+        if (j == 0) return
+        e = find(d, d%styles(j)%doc, d%styles(j)%node, N_STYLE, "section-properties")
+        if (e > 0) e = find(d, d%styles(j)%doc, e, N_STYLE, "columns")
+        if (e > 0) n = max(1, int_attr(attr(d, d%styles(j)%doc, e, "fo:column-count")))
+    end function section_columns
 
     integer function header_room(d, k, hs, header) result(h)
         !! The height a header (or footer) takes from the body: its least
@@ -1159,11 +1286,21 @@ contains
         integer, intent(in) :: k, node, depth
         integer, allocatable, intent(inout) :: list(:)
         integer :: c
+        logical :: top
         if (.not. allocated(list)) allocate (list(0))
         c = d%xml(k)%nodes(node)%first
         do while (c > 0)
             if (d%xml(k)%nodes(c)%kind == XML_ELEMENT) then
-                if (is(d, k, c, N_TEXT, "p") .or. is(d, k, c, N_TEXT, "h")) then
+                ! the body's sections: page styles and text:sections
+                top = k == 1 .and. depth == 0 .and. d%in_body .and. .not. d%in_section
+                if (top) call section_turn(d, k, c)
+                if (top .and. is(d, k, c, N_TEXT, "section")) then
+                    call continuous(d, section_columns(d, k, c))
+                    d%in_section = .true.
+                    call blocks_of(d, k, c, list, depth)
+                    d%in_section = .false.
+                    d%after_section = .true.
+                else if (is(d, k, c, N_TEXT, "p") .or. is(d, k, c, N_TEXT, "h")) then
                     call paragraph(d, k, c, list, "", 0, .false.)
                 else if (is(d, k, c, N_TEXT, "list")) then
                     call list_of(d, k, c, list, "", 1)

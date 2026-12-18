@@ -426,7 +426,46 @@ contains
         call check_labels_written()
         call check_breaks_and_math_written()
         call check_formatting_written()
+        call check_sections_written()
     end subroutine check_writing
+
+    subroutine check_sections_written()
+        !! Three sections: the first, one going on on its page in two
+        !! columns, and one on a new landscape page with its own header.
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        integer :: k, p, r, h
+        integer, allocatable :: blocks(:)
+        allocate (m%body(0), m%sections(3))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        do k = 1, 6
+            p = doc_add_para(m, pprops_t(), rprops_t())
+            r = doc_add_run(m, RUN_TEXT, "text", rprops_t())
+            m%paras(p)%n_runs = 1
+            call doc_add_block(m, BLOCK_PARA, p, m%body)
+        end do
+        m%sections(1)%last_block = 2
+        m%sections(2)%last_block = 4
+        m%sections(2)%start = "continuous"
+        m%sections(2)%columns = 2
+        m%sections(3)%last_block = 6
+        m%sections(3)%page_w = 16838
+        m%sections(3)%page_h = 11906
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "wide", rprops_t())
+        m%paras(h)%n_runs = 1
+        allocate (blocks(0))
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%sections(3)%header_blocks = blocks
+        call odt_write(m, "build/test_fortodf_edit/sections.odt", st)
+        call odt_open_file("build/test_fortodf_edit/sections.odt", back, st)
+        call check(st%ok() .and. doc_diff(m, back) == "", "three sections written and read back: " // &
+            doc_diff(m, back))
+        call check(st%ok() .and. size(back%sections) == 3 .and. all(back%sections%last_block == [2, 4, 6]), &
+            "each section ends where it did")
+    end subroutine check_sections_written
 
     subroutine check_formatting_written()
         !! Character, paragraph, cell, row and page formatting, a link over
