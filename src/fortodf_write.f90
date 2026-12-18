@@ -11,9 +11,13 @@ module fortodf_write
     use fortzip, only: zip_writer_t, zip_add, zip_finish
     use fortdoc
     use fortodf_xmltext, only: encode
+    use fortmath_markup, only: noad_to_mathml
     implicit none
     private
     public :: odt_write
+
+    ! the break before a paragraph
+    integer, parameter :: BREAK_NONE = 0, BREAK_PAGE = 1, BREAK_COLUMN = 2
 
     character(*), parameter :: NS = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' // &
         'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" ' // &
@@ -42,7 +46,7 @@ module fortodf_write
         type(styles_t) :: auto
         type(builder_t) :: pictures_manifest
         type(zip_writer_t) :: zip
-        integer :: n_tables = 0, n_pictures = 0
+        integer :: n_tables = 0, n_pictures = 0, n_objects = 0
     end type writer_t
 
 contains
@@ -95,14 +99,14 @@ contains
         integer :: k, p, j
         character(len=:), allocatable :: lstyle
         ! a page break that ends a paragraph: ODF breaks before the next one
-        logical :: brk
-        brk = .false.
+        integer :: brk
+        brk = BREAK_NONE
         k = 1
         do while (k <= size(list))
             associate (blk => d%blocks(list(k)))
                 if (blk%kind == BLOCK_TABLE) then
                     call table(d, w, blk%index, b)
-                    brk = .false.
+                    brk = BREAK_NONE
                     k = k + 1
                 else if (labelled(d, blk%index)) then
                     ! paragraphs of one list labelled alike; each item states
@@ -140,24 +144,53 @@ contains
     end function labelled
 
     recursive subroutine paragraph(d, w, p, b, brk)
-        !! Paragraph p, after a page break where `brk`; `brk` is set when p
-        !! ends in page breaks, which are left out of it.
+        !! Paragraph p, split at its page and column breaks into paragraphs
+        !! that break before them (OpenDocument breaks only before a
+        !! paragraph). `brk` is the break before p, and on return the break
+        !! that ends p with nothing after it, for the next paragraph.
         class(document_t), intent(in) :: d
         type(writer_t), intent(inout) :: w
         integer, intent(in) :: p
         type(builder_t), intent(inout) :: b
-        logical, intent(inout) :: brk
+        integer, intent(inout) :: brk
+        integer :: j, lo, first, last
+        first = d%paras(p)%first_run
+        last = first + d%paras(p)%n_runs - 1
+        lo = first
+        do j = first, last
+            if (d%runs(j)%change == CHANGE_DELETE) cycle
+            if (d%runs(j)%kind /= RUN_PAGE_BREAK .and. d%runs(j)%kind /= RUN_COLUMN_BREAK) cycle
+            if (has_text(d, lo, j - 1) .or. (lo == first .and. .not. starts_with_break(d, p))) then
+                call piece(d, w, p, lo, j - 1, b, brk)
+                brk = BREAK_NONE
+            end if
+            brk = max(brk, merge(BREAK_PAGE, BREAK_COLUMN, d%runs(j)%kind == RUN_PAGE_BREAK))
+            lo = j + 1
+        end do
+        if (has_text(d, lo, last) .or. lo == first) then
+            call piece(d, w, p, lo, last, b, brk)
+            brk = BREAK_NONE
+        end if
+    end subroutine paragraph
+
+    recursive subroutine piece(d, w, p, lo, hi, b, brk)
+        !! Runs lo..hi of paragraph p as a paragraph with break `brk` before.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: p, lo, hi, brk
+        type(builder_t), intent(inout) :: b
         character(len=:), allocatable :: style, tag
         type(pprops_t) :: pp
-        integer :: j, last
+        integer :: j
         pp = d%paras(p)%pp
-        if (brk) pp%page_break_before = 1
-        last = d%paras(p)%first_run + d%paras(p)%n_runs - 1
-        do while (last >= d%paras(p)%first_run)
-            if (d%runs(last)%kind /= RUN_PAGE_BREAK .and. d%runs(last)%change /= CHANGE_DELETE) exit
-            last = last - 1
-        end do
-        brk = last < d%paras(p)%first_run + d%paras(p)%n_runs - 1
+        select case (max(brk, own_break(pp)))
+        case (BREAK_PAGE)
+            pp%page_break_before = 1
+            pp%column_break_before = UNSET
+        case (BREAK_COLUMN)
+            pp%column_break_before = 1
+            pp%page_break_before = UNSET
+        end select
         style = auto_style(w, "paragraph", "P", '<style:paragraph-properties' // para_props(pp) // &
             '/><style:text-properties' // text_props(d%paras(p)%mark) // '/>')
         tag = "text:p"
@@ -165,11 +198,40 @@ contains
         call b%add("<" // tag // ' text:style-name="' // style // '"')
         if (tag == "text:h") call b%add(' text:outline-level="' // itoa(d%paras(p)%level + 1) // '"')
         call b%add(">")
-        do j = d%paras(p)%first_run, last
+        do j = lo, hi
             call run(d, w, j, b)
         end do
         call b%add("</" // tag // ">")
-    end subroutine paragraph
+    end subroutine piece
+
+    logical function has_text(d, lo, hi)
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: lo, hi
+        integer :: j
+        has_text = .false.
+        do j = lo, hi
+            if (d%runs(j)%change /= CHANGE_DELETE) has_text = .true.
+        end do
+    end function has_text
+
+    logical function starts_with_break(d, p)
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: p
+        integer :: j
+        starts_with_break = .false.
+        do j = d%paras(p)%first_run, d%paras(p)%first_run + d%paras(p)%n_runs - 1
+            if (d%runs(j)%change == CHANGE_DELETE) cycle
+            starts_with_break = d%runs(j)%kind == RUN_PAGE_BREAK .or. d%runs(j)%kind == RUN_COLUMN_BREAK
+            return
+        end do
+    end function starts_with_break
+
+    integer function own_break(pp) result(k)
+        type(pprops_t), intent(in) :: pp
+        k = BREAK_NONE
+        if (pp%column_break_before /= UNSET .and. pp%column_break_before > 0) k = BREAK_COLUMN
+        if (pp%page_break_before /= UNSET .and. pp%page_break_before > 0) k = BREAK_PAGE
+    end function own_break
 
     recursive subroutine run(d, w, r, b)
         class(document_t), intent(in) :: d
@@ -198,12 +260,54 @@ contains
                 inner = "<text:line-break/>"
             case (RUN_IMAGE, RUN_BOX)
                 inner = frame(d, w, r)
+            case (RUN_MATH)
+                inner = formula(d, w, r)
             end select
             if (len(inner) == 0) return
             style = auto_style(w, "text", "T", '<style:text-properties' // text_props(x%rp) // '/>')
             call b%add('<text:span text:style-name="' // style // '">' // inner // '</text:span>')
         end associate
     end subroutine run
+
+    function formula(d, w, r) result(s)
+        !! An equation as an embedded formula object (MathML), in the line.
+        !! Its size is estimated from its characters; LibreOffice sets it
+        !! anew when it formats the formula.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: r
+        character(len=:), allocatable :: s, m, name
+        integer :: size_pt, n
+        m = noad_to_mathml(d%math, d%runs(r)%math)
+        w%n_objects = w%n_objects + 1
+        name = "Object " // itoa(w%n_objects)
+        call zip_add(w%zip, name // "/content.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
+            '<math xmlns="http://www.w3.org/1998/Math/MathML"' // trim(merge(' display="block"', '                ', &
+            d%runs(r)%display)) // '><semantics><mrow>' // m // '</mrow></semantics></math>'))
+        call w%pictures_manifest%add(entry(name // "/", "application/vnd.oasis.opendocument.formula") // &
+            entry(name // "/content.xml", "text/xml"))
+        size_pt = 12
+        if (d%runs(r)%rp%size /= UNSET .and. d%runs(r)%rp%size > 0) size_pt = d%runs(r)%rp%size / 2
+        n = max(1, count_text(m))
+        s = '<draw:frame draw:style-name="' // auto_style(w, "graphic", "G", '<style:graphic-properties/>') // &
+            '" text:anchor-type="as-char" svg:width="' // pt(n * size_pt * 12) // '" svg:height="' // &
+            pt(size_pt * 30) // '"><draw:object xlink:href="./' // name // &
+            '" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>'
+    end function formula
+
+    integer function count_text(m) result(n)
+        !! The characters of markup outside its tags.
+        character(*), intent(in) :: m
+        integer :: k
+        logical :: tag
+        n = 0
+        tag = .false.
+        do k = 1, len(m)
+            if (m(k:k) == "<") tag = .true.
+            if (.not. tag .and. iand(iachar(m(k:k)), 192) /= 128) n = n + 1
+            if (m(k:k) == ">") tag = .false.
+        end do
+    end function count_text
 
     recursive function frame(d, w, r) result(s)
         !! A picture or a text box: in the line, or floating at its offsets
@@ -378,7 +482,11 @@ contains
         end if
         if (on(p%keep_next)) a = a // ' fo:keep-with-next="always"'
         if (on(p%keep_lines)) a = a // ' fo:keep-together="always"'
-        if (on(p%page_break_before)) a = a // ' fo:break-before="page"'
+        if (on(p%page_break_before)) then
+            a = a // ' fo:break-before="page"'
+        else if (on(p%column_break_before)) then
+            a = a // ' fo:break-before="column"'
+        end if
     end function para_props
 
     function cell_props(tc) result(a)

@@ -18,6 +18,7 @@ module fortodf_text
     use fortdoc_edit, only: editable_t, edit_place_t
     use fortodf_units, only: odf_twips, odf_percent, odf_color, odf_is_percent
     use fortodf_chart, only: odf_chart_read, is_odf_chart
+    use fortmath_markup, only: mathml_parse
     implicit none
     private
     public :: odt_t, odt_open, odt_open_file
@@ -711,7 +712,10 @@ contains
         case ("justify"); pp%align = ALIGN_BOTH
         end select
         v = attr(d, k, c, "fo:break-before")
-        if (len(v) > 0) pp%page_break_before = merge(1, 0, v == "page")
+        if (len(v) > 0) then
+            pp%page_break_before = merge(1, 0, v == "page")
+            pp%column_break_before = merge(1, 0, v == "column")
+        end if
         v = attr(d, k, c, "fo:keep-with-next")
         if (len(v) > 0) pp%keep_next = merge(1, 0, v == "always")
         v = attr(d, k, c, "fo:keep-together")
@@ -1495,6 +1499,35 @@ contains
         end do
     end subroutine insert_run
 
+    logical function formula(d, k, c, rp)
+        !! A draw:object whose content is MathML, as an equation run.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: k, c
+        type(rprops_t), intent(in) :: rp
+        character(len=:), allocatable :: href, text
+        type(status_t) :: st
+        integer :: obj, r, head
+        logical :: display
+        formula = .false.
+        obj = find(d, k, c, N_DRAW, "object")
+        if (obj == 0) return
+        href = attr(d, k, obj, "xlink:href")
+        if (len(href) > 2) then
+            if (href(1:2) == "./") href = href(3:)
+        end if
+        call part(d, href // "/content.xml", text, st)
+        if (.not. st%ok()) return
+        if (index(text, "Math/MathML") == 0) return
+        call mathml_parse(text, d%math, head, display, st)
+        if (.not. st%ok() .or. head == 0) return
+        r = doc_add_run(d, RUN_MATH, "", rp)
+        d%runs(r)%math = head
+        d%runs(r)%display = display
+        d%runs(r)%part = k
+        d%runs(r)%node = c
+        formula = .true.
+    end function formula
+
     subroutine frame(d, k, c, rp)
         !! A draw:frame: a picture or a text box, in the line when anchored
         !! as a character, else floating at its place.
@@ -1505,6 +1538,8 @@ contains
         character(len=:), allocatable :: anchor
         img = find(d, k, c, N_DRAW, "image")
         box = find(d, k, c, N_DRAW, "text-box")
+        ! a formula object: its equation, not its replacement picture
+        if (formula(d, k, c, rp)) return
         if (img > 0) then
             r = doc_add_run(d, RUN_IMAGE, "", rp)
             d%runs(r)%image = attr(d, k, img, "xlink:href")

@@ -8,6 +8,7 @@ program test_fortodf
     use fortzip, only: zip_writer_t, zip_add, zip_finish
     use fortdoc
     use fortodf
+    use fortmath_tex, only: latex_math_parse
     implicit none
     character(*), parameter :: NS = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' // &
         'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" ' // &
@@ -298,7 +299,35 @@ contains
         end if
         call check_page_break_written()
         call check_labels_written()
+        call check_breaks_and_math_written()
     end subroutine check_writing
+
+    subroutine check_breaks_and_math_written()
+        !! A column break inside a paragraph splits it; an equation is a
+        !! formula object read back as the same equation.
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        integer :: p, r, head
+        allocate (m%body(0), m%sections(1))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        call latex_math_parse("\frac{a}{b}+\sqrt{x^{2}}", m%math, head)
+        p = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "ab", rprops_t())
+        r = doc_add_run(m, RUN_COLUMN_BREAK, "", rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "cd ", rprops_t())
+        r = doc_add_run(m, RUN_MATH, "", rprops_t())
+        m%runs(r)%math = head
+        m%paras(p)%n_runs = 4
+        call doc_add_block(m, BLOCK_PARA, p, m%body)
+        call odt_write(m, "build/test_fortodf_edit/math.odt", st)
+        call odt_open_file("build/test_fortodf_edit/math.odt", back, st)
+        call check(st%ok() .and. size(back%body) == 2 .and. back%paras(2)%pp%column_break_before == 1, &
+            "a column break inside a paragraph splits it")
+        call check(st%ok() .and. any(back%runs(1:back%n_runs)%kind == RUN_MATH) .and. doc_diff(m, back) == "", &
+            "an equation written as a formula object reads back the same: " // doc_diff(m, back))
+    end subroutine check_breaks_and_math_written
 
     subroutine check_labels_written()
         !! List labels written exactly: numbers going on after an interruption,
