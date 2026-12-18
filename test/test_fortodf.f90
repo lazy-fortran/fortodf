@@ -86,6 +86,7 @@ program test_fortodf
     call check_editing(bytes)
     call check_structure_editing(bytes)
     call check_writing(bytes)
+    call check_inner_edits()
     call check_merged_cells()
     call check_symbol_and_display()
     call check_sheet()
@@ -466,6 +467,120 @@ contains
         call check(st%ok() .and. size(back%sections) == 3 .and. all(back%sections%last_block == [2, 4, 6]), &
             "each section ends where it did")
     end subroutine check_sections_written
+
+    subroutine check_inner_edits()
+        !! A word typed, made bold, split after and joined again in a table
+        !! cell, a note and a header whose paragraph starts with a picture;
+        !! the saved file reads back as edited.
+        type(document_t) :: m
+        type(odt_t) :: o
+        class(editable_t), allocatable :: d
+        type(status_t) :: st
+        integer :: p, r, t, n, h
+        integer, allocatable :: blocks(:)
+        allocate (m%body(0), m%sections(1))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        p = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "body", rprops_t())
+        n = doc_add_note(m, .false.)
+        r = doc_add_run(m, RUN_TEXT, "1", rprops_t(valign=VALIGN_SUPER))
+        m%runs(r)%note = n
+        m%paras(p)%n_runs = 2
+        call doc_add_block(m, BLOCK_PARA, p, m%body)
+        call text_para(m, "note text", blocks)
+        m%notes(n)%blocks = blocks
+        t = doc_add_table(m)
+        m%tables(t)%grid = [2880]
+        deallocate (m%tables(t)%rows)
+        allocate (m%tables(t)%rows(1))
+        allocate (m%tables(t)%rows(1)%cells(1))
+        call text_para(m, "cell text", blocks)
+        call text_para(m, "more", blocks)
+        m%tables(t)%rows(1)%cells(1)%blocks = blocks
+        call doc_add_block(m, BLOCK_TABLE, t, m%body)
+        ! the header's paragraph: a picture, then its text
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_IMAGE, "", rprops_t())
+        m%runs(r)%image = "Pictures/logo.png"
+        m%runs(r)%cx = 914400
+        m%runs(r)%cy = 457200
+        r = doc_add_run(m, RUN_TEXT, "Head text", rprops_t())
+        m%paras(h)%n_runs = 2
+        blocks = [integer ::]
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%sections(1)%header_blocks = blocks
+        call odt_write(m, "build/test_fortodf_edit/inner.odt", st)
+        call odt_open_file("build/test_fortodf_edit/inner.odt", o, st)
+        call check(st%ok(), "a document with a table, a note and a header")
+        allocate (d, source=o)
+        call edit_in(d, "cell text", "cell Zqx text")
+        call edit_in(d, "note text", "note Zqx text")
+        call edit_in(d, "Head text", "Head Zqx text")
+    end subroutine check_inner_edits
+
+    subroutine text_para(m, text, list)
+        !! A paragraph of `text` added to `list` ("more" adds to it, other
+        !! texts start it anew).
+        type(document_t), intent(inout) :: m
+        character(*), intent(in) :: text
+        integer, allocatable, intent(inout) :: list(:)
+        integer :: q, j
+        if (text /= "more" .or. .not. allocated(list)) list = [integer ::]
+        q = doc_add_para(m, pprops_t(), rprops_t())
+        j = doc_add_run(m, RUN_TEXT, text, rprops_t())
+        m%paras(q)%n_runs = 1
+        call doc_add_block(m, BLOCK_PARA, q, list)
+    end subroutine text_para
+
+    subroutine edit_in(doc, text, expect)
+        !! "Zqx " typed after the first word of the paragraph that ends in
+        !! `text` (a note's number comes first), made bold, the paragraph
+        !! split after it and joined again, saved.
+        class(editable_t), intent(inout) :: doc
+        character(*), intent(in) :: text, expect
+        class(editable_t), allocatable :: back
+        type(odt_t) :: b
+        type(status_t) :: st
+        character(len=:), allocatable :: full, lead
+        integer :: q, k, at
+        q = 0
+        do k = 1, doc%n_paras
+            full = doc_para_text(doc, k)
+            if (len(full) >= len(text)) then
+                if (full(len(full) - len(text) + 1:) == text) q = k
+            end if
+        end do
+        full = doc_para_text(doc, q)
+        lead = full(:len(full) - len(text))
+        at = len(lead) + index(text, " ")
+        call doc%insert(doc_place_at(doc, q, at), "Zqx ", st)
+        call doc%format(doc_place_at(doc, q, at), doc_place_at(doc, q, at + 4), PROP_BOLD, "on", st)
+        call doc%split(doc_place_at(doc, q, at + 4), st)
+        call check(st%ok() .and. doc_para_text(doc, q) == lead // expect(:at - len(lead) + 4), "split in the " // text)
+        call doc%delete(doc_place_at(doc, q, at + 4), edit_place_t(split_off(doc, q, expect(at - len(lead) + 5:)), &
+            0, 0), st)
+        call check(st%ok() .and. doc_para_text(doc, q) == lead // expect, "typed, bold, split and joined in the " // &
+            text // ": " // doc_para_text(doc, q))
+        call doc%save("build/test_fortodf_edit/inner_edited.odt", st)
+        call odt_open_file("build/test_fortodf_edit/inner_edited.odt", b, st)
+        allocate (back, source=b)
+        call check(st%ok() .and. doc_diff(doc, back) == "", "the edit in the " // text // " saved: " // &
+            doc_diff(doc, back))
+    end subroutine edit_in
+
+    integer function split_off(doc, q, rest) result(nx)
+        !! The paragraph the split made: the one other than q with the rest
+        !! of the text.
+        class(editable_t), intent(in) :: doc
+        integer, intent(in) :: q
+        character(*), intent(in) :: rest
+        integer :: k
+        nx = 0
+        do k = 1, doc%n_paras
+            if (k /= q .and. doc_para_text(doc, k) == rest) nx = k
+        end do
+    end function split_off
 
     subroutine check_formatting_written()
         !! Character, paragraph, cell, row and page formatting, a link over
