@@ -261,6 +261,10 @@ contains
         call e%restore("content.xml", text, st)
         call check(st%ok() .and. doc_para_text(e, p) == "  a  c1" .and. e%paras(p)%pp%align /= ALIGN_CENTER, &
             "undo by an earlier part")
+        call e%insert(doc_place_at(e, p, 1), "y" // achar(1) // "z", st)
+        call check(st%ok() .and. doc_para_text(e, p) == " yz a  c1", "control characters are left out")
+        call e%insert(doc_place_at(e, p, 1), achar(12), st)
+        call check(.not. st%ok() .and. doc_para_text(e, p) == " yz a  c1", "a page break is refused for now")
         call e%insert(edit_place_t(p, 0, 0), "x", st, author="Tester")
         call check(.not. st%ok(), "tracked changes are refused for now")
     end subroutine check_editing
