@@ -290,6 +290,12 @@ contains
         diff = "not read"
         if (st%ok()) diff = doc_diff(o, back)
         call check(diff == "", "the written file reads back as the same model: " // diff)
+        o%footnote_format = "lowerRoman"
+        call odt_write(o, dir // "/roman.odt", st)
+        call odt_open_file(dir // "/roman.odt", back, st)
+        call check(st%ok() .and. back%footnote_format == "lowerRoman" .and. back%endnote_format == "lowerRoman", &
+            "note number formats written and read")
+        call odt_open_file(dir // "/written.odt", back, st)
         call check(back%n_notes == 1 .and. back%paras(back%blocks(back%body(3))%index)%label == &
             o%paras(o%blocks(o%body(3))%index)%label, "the footnote and the list label are kept")
         call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
