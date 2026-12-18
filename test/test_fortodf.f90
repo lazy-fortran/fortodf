@@ -425,7 +425,77 @@ contains
         call check_page_break_written()
         call check_labels_written()
         call check_breaks_and_math_written()
+        call check_formatting_written()
     end subroutine check_writing
+
+    subroutine check_formatting_written()
+        !! Character, paragraph, cell, row and page formatting, a link over
+        !! text and a tab, a header and a note's own number mark written and
+        !! read back the same; the mark keeps its font, and no space is added
+        !! before text that starts with one.
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        type(rprops_t) :: rp
+        integer :: p, r, t, n, h
+        integer, allocatable :: blocks(:)
+        allocate (m%body(0), m%sections(1))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        m%default_rp%lang = "en-US"
+        p = doc_add_para(m, pprops_t(), rprops_t())
+        m%paras(p)%pp%n_tabs = 1
+        m%paras(p)%pp%tab_pos(1) = 4320
+        m%paras(p)%pp%tab_kind(1) = TAB_RIGHT
+        m%paras(p)%pp%tab_leader(1) = iachar(".")
+        m%paras(p)%pp%border(EDGE_BOTTOM) = border_t(style=BORDER_SINGLE, size=8, color=255)
+        rp = rprops_t(spacing=20, scale=90, kern=16, lang="de-AT", font_ea="Noto Serif CJK SC")
+        r = doc_add_run(m, RUN_TEXT, "Gesperrt " // char(228) // char(184) // char(173), rp)
+        r = doc_add_run(m, RUN_TEXT, "link", rprops_t())
+        m%runs(r)%link = "https://example.org/"
+        r = doc_add_run(m, RUN_TAB, "", rprops_t())
+        m%runs(r)%link = "https://example.org/"
+        ! a footnote whose text starts with its own number mark
+        n = doc_add_note(m, .false.)
+        r = doc_add_run(m, RUN_TEXT, "1", rprops_t(valign=VALIGN_SUPER))
+        m%runs(r)%note = n
+        m%paras(p)%n_runs = 4
+        call doc_add_block(m, BLOCK_PARA, p, m%body)
+        allocate (blocks(0))
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "1", rprops_t(valign=VALIGN_SUPER, font="Liberation Sans"))
+        r = doc_add_run(m, RUN_TEXT, " note", rprops_t())
+        m%paras(h)%n_runs = 2
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%notes(n)%blocks = blocks
+        t = doc_add_table(m)
+        m%tables(t)%grid = [2880]
+        deallocate (m%tables(t)%rows)
+        allocate (m%tables(t)%rows(1))
+        allocate (m%tables(t)%rows(1)%cells(1))
+        m%tables(t)%rows(1)%height = 720
+        m%tables(t)%rows(1)%exact = .true.
+        m%tables(t)%rows(1)%cells(1)%tc%valign = CELL_CENTER
+        m%tables(t)%rows(1)%cells(1)%tc%margin = [0, 115, 0, 115]
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "cell", rprops_t())
+        m%paras(h)%n_runs = 1
+        blocks = [integer ::]
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%tables(t)%rows(1)%cells(1)%blocks = blocks
+        call doc_add_block(m, BLOCK_TABLE, t, m%body)
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "head", rprops_t())
+        m%paras(h)%n_runs = 1
+        blocks = [integer ::]
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%sections(1)%header_blocks = blocks
+        m%sections(1)%columns = 2
+        call odt_write(m, "build/test_fortodf_edit/formatting.odt", st)
+        call odt_open_file("build/test_fortodf_edit/formatting.odt", back, st)
+        call check(st%ok() .and. doc_diff(m, back) == "", "formatting written reads back the same: " // &
+            doc_diff(m, back))
+    end subroutine check_formatting_written
 
     subroutine check_breaks_and_math_written()
         !! A column break inside a paragraph splits it; an equation is a
