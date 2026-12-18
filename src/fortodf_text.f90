@@ -65,7 +65,7 @@ module fortodf_text
         character(len=:), allocatable :: name, data
     end type added_t
 
-    type, public, extends(editable_t) :: odt_t
+    type, extends(editable_t) :: odt_t
         !! An OpenDocument text: the common model with the package and its
         !! content and styles XML.
         type(zip_archive_t) :: zip
