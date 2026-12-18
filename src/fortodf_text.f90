@@ -19,6 +19,7 @@ module fortodf_text
     use fortodf_units, only: odf_twips, odf_percent, odf_color, odf_is_percent
     use fortodf_chart, only: odf_chart_read, is_odf_chart
     use fortmath_markup, only: mathml_parse
+    use fortdoc_symbol, only: symbol_unicode
     implicit none
     private
     public :: odt_t, odt_open, odt_open_file
@@ -664,6 +665,7 @@ contains
         if (len(v) > 0) rp%scale = nint(odf_percent(v))
         v = attr(d, k, c, "text:display")
         if (v == "none") rp%vanish = 1
+        if (v == "true") rp%vanish = 0
         lang = attr(d, k, c, "fo:language")
         country = attr(d, k, c, "fo:country")
         if (len(lang) > 0 .and. lang /= "zxx") then
@@ -1413,7 +1415,16 @@ contains
         type(rprops_t), intent(in) :: rp
         integer, intent(in) :: k, node
         integer :: r
-        r = doc_add_run(d, RUN_TEXT, s, rp)
+        type(rprops_t) :: srp
+        if (trim(rp%font) == "Symbol") then
+            ! the Symbol font's Greek letters and signs as Unicode, in a font
+            ! that has them, as the Word reader gives them
+            srp = rp
+            srp%font = "Times New Roman"
+            r = doc_add_run(d, RUN_TEXT, symbol_unicode(s), srp)
+        else
+            r = doc_add_run(d, RUN_TEXT, s, rp)
+        end if
         d%runs(r)%link = link
         d%runs(r)%part = k
         d%runs(r)%node = node
@@ -1519,7 +1530,8 @@ contains
         if (.not. st%ok()) return
         if (index(text, "Math/MathML") == 0) return
         call mathml_parse(text, d%math, head, display, st)
-        if (.not. st%ok() .or. head == 0) return
+        ! an empty formula is still one
+        if (.not. st%ok()) return
         r = doc_add_run(d, RUN_MATH, "", rp)
         d%runs(r)%math = head
         d%runs(r)%display = display

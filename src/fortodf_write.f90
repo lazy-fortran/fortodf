@@ -264,7 +264,10 @@ contains
                 inner = formula(d, w, r)
             end select
             if (len(inner) == 0) return
-            style = auto_style(w, "text", "T", '<style:text-properties' // text_props(x%rp) // '/>')
+            ! all of the run's formatting with the document's defaults, so
+            ! that nothing comes from the paragraph mark's
+            style = auto_style(w, "text", "T", '<style:text-properties' // &
+                text_props(merge_r(d%default_rp, x%rp)) // '/>')
             call b%add('<text:span text:style-name="' // style // '">' // inner // '</text:span>')
         end associate
     end subroutine run
@@ -457,8 +460,10 @@ contains
             a = a // ' style:text-position="super 58%"'
         case (VALIGN_SUB)
             a = a // ' style:text-position="sub 58%"'
+        case default
+            a = a // ' style:text-position="0% 100%"'
         end select
-        if (on(r%vanish)) a = a // ' text:display="none"'
+        a = a // ' text:display="' // trim(merge("none", "true", on(r%vanish))) // '"'
     end function text_props
 
     function para_props(p) result(a)

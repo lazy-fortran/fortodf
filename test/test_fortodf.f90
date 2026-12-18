@@ -86,6 +86,7 @@ program test_fortodf
     call check_editing(bytes)
     call check_writing(bytes)
     call check_merged_cells()
+    call check_symbol_and_display()
     call check_sheet()
     if (failures > 0) error stop 1
     print '(a)', "fortodf: all checks passed"
@@ -380,6 +381,31 @@ contains
         call check(st%ok() .and. back%paras(2)%pp%page_break_before == 1 .and. doc_diff(m, back) == "", &
             "a page break ending a paragraph breaks before the next")
     end subroutine check_page_break_written
+
+    subroutine check_symbol_and_display()
+        !! Symbol-font text in Unicode; text shown again inside hidden text.
+        type(zip_writer_t) :: zz
+        integer(int8), allocatable :: b(:)
+        type(odt_t) :: o
+        type(status_t) :: st
+        integer :: r
+        call zip_add(zz, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.text"), 0)
+        call zip_add(zz, "content.xml", str_to_bytes('<office:document-content ' // NS // '>' // &
+            '<office:automatic-styles><style:style style:name="S" style:family="text"><style:text-properties ' // &
+            'fo:font-family="Symbol"/></style:style><style:style style:name="H" style:family="text">' // &
+            '<style:text-properties text:display="none"/></style:style><style:style style:name="V" ' // &
+            'style:family="text"><style:text-properties text:display="true"/></style:style>' // &
+            '</office:automatic-styles><office:body><office:text><text:p><text:span text:style-name="S">p' // &
+            '</text:span><text:span text:style-name="H">x<text:span text:style-name="V">y</text:span></text:span>' // &
+            '</text:p></office:text></office:body></office:document-content>'))
+        call zip_finish(zz, b)
+        call odt_open(b, o, st)
+        r = o%paras(1)%first_run
+        call check(st%ok() .and. o%runs(r)%text == achar(207) // achar(128) .and. trim(o%runs(r)%rp%font) /= "Symbol", &
+            "Symbol-font text in Unicode")
+        call check(st%ok() .and. o%runs(r + 1)%rp%vanish == 1 .and. o%runs(r + 2)%rp%vanish == 0, &
+            "shown text inside hidden text")
+    end subroutine check_symbol_and_display
 
     subroutine check_merged_cells()
         !! A cell spanning two columns and two rows: the row below holds one
