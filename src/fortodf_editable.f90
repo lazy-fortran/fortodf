@@ -14,6 +14,7 @@ submodule (fortodf_text) fortodf_editable
     use fortstd, only: STD_ERR_ARGUMENT, to_lower, write_file, str_to_bytes, builder_t
     use fortstd_xml, only: xml_patch_t, xml_serialize, xml_escape, xml_name
     use fortzip, only: zip_writer_t, zip_add, zip_copy, zip_finish
+    use fortodf_xmltext, only: encode
     use fortdoc_edit, only: PROP_BOLD, PROP_ITALIC, PROP_UNDERLINE, PROP_STRIKE, PROP_SIZE, PROP_COLOR, &
         PROP_HIGHLIGHT, PROP_FONT, PROP_VALIGN, PARA_ALIGN, PARA_INDENT_LEFT, PARA_INDENT_RIGHT, &
         PARA_INDENT_FIRST, PARA_SPACE_BEFORE, PARA_SPACE_AFTER, PARA_LINE, doc_run_length
@@ -674,48 +675,6 @@ contains
         text_like = .false.
     end function text_like
 
-    function encode(t, tp) result(s)
-        !! Text as ODF content: tabs, line breaks, and spaces as text:s where
-        !! whitespace collapsing would drop them (at the start and after a
-        !! space or line break).
-        character(*), intent(in) :: t, tp
-        character(len=:), allocatable :: s
-        type(builder_t) :: b
-        integer :: i, m
-        logical :: after_space
-        after_space = .true.
-        i = 1
-        do while (i <= len(t))
-            select case (t(i:i))
-            case (achar(9))
-                call b%add("<" // tp // ":tab/>")
-                after_space = .false.
-                i = i + 1
-            case (achar(10))
-                call b%add("<" // tp // ":line-break/>")
-                after_space = .true.
-                i = i + 1
-            case (" ")
-                m = verify(t(i:), " ") - 1
-                if (m < 0) m = len(t) - i + 1
-                if (.not. after_space) then
-                    call b%add(" ")
-                    i = i + 1
-                    m = m - 1
-                end if
-                if (m == 1) call b%add("<" // tp // ":s/>")
-                if (m > 1) call b%add("<" // tp // ':s ' // tp // ':c="' // num_text(real(m)) // '"/>')
-                i = i + m
-                after_space = .true.
-            case default
-                ! XML 1.0 has no other control characters
-                if (iachar(t(i:i)) >= 32) call b%add(xml_escape(t(i:i)))
-                after_space = .false.
-                i = i + 1
-            end select
-        end do
-        s = b%str()
-    end function encode
 
     ! --- styles --------------------------------------------------------------
 

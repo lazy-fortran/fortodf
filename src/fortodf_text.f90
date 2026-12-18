@@ -636,8 +636,9 @@ contains
         v = attr(d, k, c, "fo:color")
         if (len(v) > 0) rp%color = odf_color(v)
         if (attr(d, k, c, "style:use-window-font-color") == "true") rp%color = -1
+        ! text background: Word's highlight and shading both become it
         v = attr(d, k, c, "fo:background-color")
-        if (len(v) > 0) rp%shade = odf_color(v)
+        if (len(v) > 0) rp%highlight = odf_color(v)
         v = attr(d, k, c, "style:text-position")
         if (len(v) > 0) then
             if (v(1:min(5, len(v))) == "super") then
@@ -1568,7 +1569,7 @@ contains
         integer, intent(in) :: k, node
         integer, allocatable, intent(inout) :: list(:)
         integer :: t, j, c, ncols, rep, w
-        integer, allocatable :: grid(:), below(:)
+        integer, allocatable :: grid(:), below(:), below_span(:)
         t = doc_add_table(d)
         d%tables(t)%part = k
         d%tables(t)%node = node
@@ -1586,8 +1587,9 @@ contains
         d%tables(t)%grid = grid
         d%tables(t)%fixed = .true.
         ncols = size(grid)
-        allocate (below(max(1, ncols)))
+        allocate (below(max(1, ncols)), below_span(max(1, ncols)))
         below = 0
+        below_span = 1
         call rows(node, .false.)
         call doc_add_block(d, BLOCK_TABLE, t, list)
     contains
@@ -1639,7 +1641,7 @@ contains
             type(row_t) :: rw
             type(row_t), allocatable :: grown(:)
             type(cell_t) :: cell
-            integer :: e, s, col, span, vspan, crep, q
+            integer :: e, s, col, span, vspan, crep, q, skip
             rw%node = r
             rw%header = header
             allocate (rw%cells(0))
@@ -1650,21 +1652,32 @@ contains
                 rw%exact = .not. d%styles(s)%row_min .and. d%styles(s)%row_height > 0
             end if
             col = 1
+            skip = 0
             e = d%xml(k)%nodes(r)%first
             do while (e > 0)
                 if (is(d, k, e, N_TABLE, "table-cell") .or. is(d, k, e, N_TABLE, "covered-table-cell")) then
                     crep = max(1, int_attr(attr(d, k, e, "table:number-columns-repeated")))
                     do q = 1, min(crep, 64)
+                        if (skip > 0 .and. is(d, k, e, N_TABLE, "covered-table-cell")) then
+                            skip = skip - 1
+                            col = col + 1
+                            cycle
+                        end if
                         if (is(d, k, e, N_TABLE, "covered-table-cell")) then
                             ! under a cell spanning rows: a continued cell; else
                             ! part of a span to the left, which has its width
                             if (col <= size(below)) then
                                 if (below(col) > 0) then
-                                    cell = cell_t(col=col, vmerge=VMERGE_CONTINUE, node=e)
-                                    if (col <= ncols) cell%width = grid(col)
+                                    ! as wide as the cell above, whose
+                                    ! columns its covered cells take
+                                    cell = cell_t(col=col, span=below_span(col), vmerge=VMERGE_CONTINUE, node=e)
+                                    if (col <= ncols) cell%width = sum(grid(col:min(ncols, col + cell%span - 1)))
                                     allocate (cell%blocks(0))
                                     rw%cells = [rw%cells, cell]
                                     below(col) = below(col) - 1
+                                    skip = cell%span - 1
+                                    col = col + 1
+                                    cycle
                                 end if
                             end if
                             col = col + 1
@@ -1675,7 +1688,10 @@ contains
                         cell = cell_t(col=col, span=span, node=e)
                         if (vspan > 1) then
                             cell%vmerge = VMERGE_RESTART
-                            if (col <= size(below)) below(col) = vspan - 1
+                            if (col <= size(below)) then
+                                below(col) = vspan - 1
+                                below_span(col) = span
+                            end if
                         end if
                         if (col <= ncols) cell%width = sum(grid(col:min(ncols, col + span - 1)))
                         s = style_of(d, "table-cell", attr(d, k, e, "table:style-name"))
