@@ -54,6 +54,8 @@ module fortodf_write
         ! the comment whose range is open, and the depth of notes and
         ! comments being written inside the text
         integer :: comment = 0, nested = 0
+        ! the master page the next body paragraph or table starts
+        character(len=:), allocatable :: master
     end type writer_t
 
 contains
@@ -70,7 +72,7 @@ contains
         call new_styles(w%auto, "")
         ! ODF wants the mimetype first and stored
         call zip_add(w%zip, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.text"), 0)
-        if (allocated(d%body)) call blocks(d, w, d%body, body)
+        if (allocated(d%body)) call body_sections(d, w, body)
         call master_page(d, w, master, master_styles)
         call zip_add(w%zip, "content.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
             '<office:document-content ' // NS // '><office:automatic-styles>' // w%auto%xml // &
@@ -78,7 +80,7 @@ contains
             '</office:text></office:body></office:document-content>'))
         call zip_add(w%zip, "styles.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
             '<office:document-styles ' // NS // '><office:styles>' // defaults(d) // '</office:styles>' // &
-            '<office:automatic-styles>' // page_layout(d) // master_styles // '</office:automatic-styles>' // &
+            '<office:automatic-styles>' // page_layouts(d) // master_styles // '</office:automatic-styles>' // &
             '<office:master-styles>' // master // '</office:master-styles></office:document-styles>'))
         call zip_add(w%zip, "settings.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
             '<office:document-settings ' // NS // '><office:settings><config:config-item-set ' // &
@@ -258,7 +260,8 @@ contains
             pp%page_break_before = UNSET
         end select
         style = auto_style(w, "paragraph", "P", '<style:paragraph-properties' // para_props(pp) // &
-            '>' // tab_stops(pp) // '</style:paragraph-properties><style:text-properties' // text_props(d%paras(p)%mark) // '/>')
+            '>' // tab_stops(pp) // '</style:paragraph-properties><style:text-properties' // &
+            text_props(d%paras(p)%mark) // '/>', master_attr(w))
         tag = "text:p"
         if (d%paras(p)%level >= 0 .and. d%paras(p)%level < 10 .and. .not. labelled(d, p)) tag = "text:h"
         call b%add("<" // tag // ' text:style-name="' // style // '"')
@@ -399,6 +402,70 @@ contains
         end associate
     end subroutine run
 
+    function master_attr(w) result(a)
+        !! The master page a body paragraph or table starts, once.
+        type(writer_t), intent(inout) :: w
+        character(len=:), allocatable :: a
+        a = ""
+        if (w%nested > 0 .or. .not. allocated(w%master)) return
+        if (len(w%master) > 0) a = ' style:master-page-name="' // w%master // '"'
+        w%master = ""
+    end function master_attr
+
+    subroutine body_sections(d, w, b)
+        !! The body by sections: one that starts a page starts its master
+        !! page, one that goes on on the page is a text:section with its
+        !! columns.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        type(builder_t), intent(inout) :: b
+        integer :: k, lo, hi
+        if (n_sections(d) <= 1) then
+            call blocks(d, w, d%body, b)
+            return
+        end if
+        lo = 1
+        do k = 1, n_sections(d)
+            hi = min(size(d%body), d%sections(k)%last_block)
+            if (k == n_sections(d)) hi = size(d%body)
+            w%master = ""
+            if (page_start(d, k)) then
+                if (k > 1) w%master = master_name(k)
+                call blocks(d, w, d%body(lo:hi), b)
+            else
+                call b%add('<text:section text:name="Section' // itoa(k) // '" text:style-name="' // &
+                    auto_style(w, "section", "Sect", '<style:section-properties><style:columns fo:column-count="' // &
+                    itoa(max(1, d%sections(k)%columns)) // '" fo:column-gap="' // pt(d%sections(k)%column_space) // &
+                    '"/></style:section-properties>') // '">')
+                call blocks(d, w, d%body(lo:hi), b)
+                call b%add('</text:section>')
+            end if
+            lo = max(lo, hi + 1)
+        end do
+        w%master = ""
+    end subroutine body_sections
+
+    integer function n_sections(d) result(n)
+        class(document_t), intent(in) :: d
+        n = 0
+        if (allocated(d%sections)) n = size(d%sections)
+    end function n_sections
+
+    logical function page_start(d, k)
+        !! Whether section k starts a page (and has its own master page).
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: k
+        page_start = k == 1
+        if (k > 1) page_start = trim(d%sections(k)%start) /= "continuous"
+    end function page_start
+
+    function master_name(k) result(s)
+        integer, intent(in) :: k
+        character(len=:), allocatable :: s
+        s = "Standard"
+        if (k > 1) s = "Section" // itoa(k)
+    end function master_name
+
     integer function note_mark(d, n, cite) result(r)
         !! The run that begins note n with its citation `cite`, or 0.
         class(document_t), intent(in) :: d
@@ -523,7 +590,12 @@ contains
         character(len=:), allocatable :: style
         w%n_tables = w%n_tables + 1
         associate (x => d%tables(t))
-            call b%add('<table:table table:name="Table' // itoa(w%n_tables) // '">')
+            call b%add('<table:table table:name="Table' // itoa(w%n_tables) // '"')
+            if (w%nested == 0 .and. allocated(w%master)) then
+                if (len(w%master) > 0) call b%add(' table:style-name="' // auto_style(w, "table", "Ta", &
+                    '<style:table-properties/>', master_attr(w)) // '"')
+            end if
+            call b%add('>')
             if (allocated(x%grid)) then
                 do j = 1, size(x%grid)
                     style = auto_style(w, "table-column", "C", '<style:table-column-properties ' // &
@@ -884,14 +956,18 @@ contains
 
     ! --- styles and the page -------------------------------------------------
 
-    function auto_style(w, family, prefix, children) result(name)
-        !! The automatic style of this family with these children, made once.
+    function auto_style(w, family, prefix, children, attrs) result(name)
+        !! The automatic style of this family with these children (and
+        !! attributes), made once.
         type(writer_t), intent(inout) :: w
         character(*), intent(in) :: family, prefix, children
-        character(len=:), allocatable :: name, key
+        character(*), intent(in), optional :: attrs
+        character(len=:), allocatable :: name, key, more
         type(str_list_t), allocatable :: grown(:)
         integer :: k
-        key = family // "|" // children
+        more = ""
+        if (present(attrs)) more = attrs
+        key = family // "|" // more // "|" // children
         do k = 1, w%auto%n
             if (w%auto%keys(k)%s == key) then
                 name = w%auto%tag // prefix // itoa(k)
@@ -911,7 +987,7 @@ contains
                 '</text:list-style>'
         else
             w%auto%xml = w%auto%xml // '<style:style style:name="' // name // '" style:family="' // family // &
-                '">' // children // '</style:style>'
+                '"' // more // '>' // children // '</style:style>'
         end if
     end function auto_style
 
@@ -1013,14 +1089,28 @@ contains
         end select
     end function odf_format
 
-    function page_layout(d) result(s)
+    function page_layouts(d) result(s)
+        !! The page layouts of the sections that start a page.
         class(document_t), intent(in) :: d
-        character(len=:), allocatable :: s, head, foot, columns
+        character(len=:), allocatable :: s
         type(section_t) :: sec
-        integer :: top, bottom
-        if (allocated(d%sections)) then
-            if (size(d%sections) > 0) sec = d%sections(1)
+        integer :: k
+        if (n_sections(d) == 0) then
+            s = page_layout(d, sec, 1)
+            return
         end if
+        s = ""
+        do k = 1, n_sections(d)
+            if (page_start(d, k)) s = s // page_layout(d, d%sections(k), k)
+        end do
+    end function page_layouts
+
+    function page_layout(d, sec, k) result(s)
+        class(document_t), intent(in) :: d
+        type(section_t), intent(in) :: sec
+        integer, intent(in) :: k
+        character(len=:), allocatable :: s, head, foot, columns
+        integer :: top, bottom
         ! a header stands at the page's margin and takes the room down to the
         ! body as its least height, where Word measures both from the edge
         top = sec%top
@@ -1040,7 +1130,7 @@ contains
         columns = ""
         if (sec%columns > 1) columns = '<style:columns fo:column-count="' // itoa(sec%columns) // &
             '" fo:column-gap="' // pt(sec%column_space) // '"/>'
-        s = '<style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="' // &
+        s = '<style:page-layout style:name="pm' // itoa(k) // '"><style:page-layout-properties fo:page-width="' // &
             pt(sec%page_w) // '" fo:page-height="' // pt(sec%page_h) // '" fo:margin-top="' // pt(top) // &
             '" fo:margin-bottom="' // pt(bottom) // '" fo:margin-left="' // pt(sec%left) // &
             '" fo:margin-right="' // pt(sec%right) // '">' // columns // '</style:page-layout-properties>' // &
@@ -1062,34 +1152,47 @@ contains
     end subroutine new_styles
 
     subroutine master_page(d, w, s, auto)
-        !! The master page with the first section's headers and footers (also
-        !! the first page's and even pages' ones where they show), and the
-        !! automatic styles they use (styles.xml's own).
+        !! The master pages of the sections that start a page, with their
+        !! headers and footers (also the first page's and even pages' ones
+        !! where they show), and the automatic styles they use (styles.xml's
+        !! own).
         class(document_t), intent(in) :: d
         type(writer_t), intent(inout) :: w
         character(len=:), allocatable, intent(out) :: s, auto
         type(styles_t) :: content
-        type(section_t) :: sec
+        type(section_t) :: none
+        integer :: k
         content = w%auto
         call new_styles(w%auto, "M")
-        if (allocated(d%sections)) then
-            if (size(d%sections) > 0) sec = d%sections(1)
+        s = ""
+        if (n_sections(d) == 0) then
+            s = one(none, 1)
+        else
+            do k = 1, n_sections(d)
+                if (page_start(d, k)) s = s // one(d%sections(k), k)
+            end do
         end if
-        s = '<style:master-page style:name="Standard" style:page-layout-name="pm1">'
-        if (any_header(d, sec, .true.)) then
-            s = s // part("style:header", sec%header_blocks)
-            if (d%even_odd) s = s // part("style:header-left", sec%even_header_blocks)
-            if (sec%title_page) s = s // part("style:header-first", sec%first_header_blocks)
-        end if
-        if (any_header(d, sec, .false.)) then
-            s = s // part("style:footer", sec%footer_blocks)
-            if (d%even_odd) s = s // part("style:footer-left", sec%even_footer_blocks)
-            if (sec%title_page) s = s // part("style:footer-first", sec%first_footer_blocks)
-        end if
-        s = s // '</style:master-page>'
         auto = w%auto%xml
         w%auto = content
     contains
+        function one(sec, k) result(x)
+            type(section_t), intent(in) :: sec
+            integer, intent(in) :: k
+            character(len=:), allocatable :: x
+            x = '<style:master-page style:name="' // master_name(k) // '" style:page-layout-name="pm' // itoa(k) // '">'
+            if (any_header(d, sec, .true.)) then
+                x = x // part("style:header", sec%header_blocks)
+                if (d%even_odd) x = x // part("style:header-left", sec%even_header_blocks)
+                if (sec%title_page) x = x // part("style:header-first", sec%first_header_blocks)
+            end if
+            if (any_header(d, sec, .false.)) then
+                x = x // part("style:footer", sec%footer_blocks)
+                if (d%even_odd) x = x // part("style:footer-left", sec%even_footer_blocks)
+                if (sec%title_page) x = x // part("style:footer-first", sec%first_footer_blocks)
+            end if
+            x = x // '</style:master-page>'
+        end function one
+
         function part(tag, list) result(x)
             character(*), intent(in) :: tag
             integer, allocatable, intent(in) :: list(:)
