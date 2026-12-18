@@ -1751,7 +1751,8 @@ contains
                         allocate (cell%blocks(0))
                         call blocks_of(d, k, e, cell%blocks, 1)
                         rw%cells = [rw%cells, cell]
-                        col = col + span
+                        ! the columns it spans each have a covered cell of their own
+                        col = col + 1
                     end do
                 end if
                 e = d%xml(k)%nodes(e)%next

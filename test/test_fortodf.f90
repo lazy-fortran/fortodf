@@ -429,6 +429,7 @@ contains
         call check(st%ok() .and. size(o%tables(t)%rows(2)%cells) == 2 .and. &
             o%tables(t)%rows(2)%cells(1)%span == 2 .and. o%tables(t)%rows(2)%cells(1)%vmerge == VMERGE_CONTINUE &
             .and. o%tables(t)%rows(2)%cells(2)%col == 3, "a continued cell as wide as the merged cell above")
+        call check(st%ok() .and. o%tables(t)%rows(1)%cells(2)%col == 3, "a cell after a spanned one in its own column")
     end subroutine check_merged_cells
 
     integer function count_of(s, what) result(n)
