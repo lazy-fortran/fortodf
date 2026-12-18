@@ -28,7 +28,8 @@ module fortodf_write
         'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" ' // &
         'xmlns:xlink="http://www.w3.org/1999/xlink" ' // &
         'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' // &
-        'xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" office:version="1.3"'
+        'xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" ' // &
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.3"'
 
     type :: styles_t
         !! Automatic styles by their XML, each written once under its name;
@@ -50,6 +51,9 @@ module fortodf_write
         integer :: n_tables = 0, n_pictures = 0, n_objects = 0
         ! a note's own number mark, which OpenDocument shows by itself
         integer :: skip_run = 0
+        ! the comment whose range is open, and the depth of notes and
+        ! comments being written inside the text
+        integer :: comment = 0, nested = 0
     end type writer_t
 
 contains
@@ -263,8 +267,56 @@ contains
         do j = lo, hi
             call run(d, w, j, b)
         end do
+        ! a comment's range ends here unless later runs go on in it (notes'
+        ! and comments' own runs, which come later, are in none)
+        if (w%nested == 0 .and. w%comment > 0) then
+            if (.not. any(d%runs(hi + 1:d%n_runs)%comment == w%comment)) call comment_turn(d, w, 0, b)
+        end if
         call b%add("</" // tag // ">")
     end subroutine piece
+
+    recursive subroutine point_comments(d, w, r, b)
+        !! The comments on no text that stand before run r.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: r
+        type(builder_t), intent(inout) :: b
+        integer :: c
+        do c = 1, d%n_comments
+            if (d%comments(c)%run /= r) cycle
+            if (any(d%runs(1:d%n_runs)%comment == c)) cycle
+            call comment_start(d, w, c, b)
+            call b%add('<office:annotation-end office:name="c' // itoa(c) // '"/>')
+        end do
+    end subroutine point_comments
+
+    recursive subroutine comment_turn(d, w, c, b)
+        !! Ends the open comment's range and starts comment c's (0 none).
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: c
+        type(builder_t), intent(inout) :: b
+        if (c == w%comment) return
+        if (w%comment > 0) call b%add('<office:annotation-end office:name="c' // itoa(w%comment) // '"/>')
+        w%comment = 0
+        if (c <= 0 .or. c > d%n_comments) return
+        w%comment = c
+        call comment_start(d, w, c, b)
+    end subroutine comment_turn
+
+    recursive subroutine comment_start(d, w, c, b)
+        !! Comment c with its author and text, where its range starts.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: c
+        type(builder_t), intent(inout) :: b
+        type(builder_t) :: inner
+        w%nested = w%nested + 1
+        if (allocated(d%comments(c)%blocks)) call blocks(d, w, d%comments(c)%blocks, inner)
+        w%nested = w%nested - 1
+        call b%add('<office:annotation office:name="c' // itoa(c) // '"><dc:creator>' // &
+            xml_escape(trim(d%comments(c)%author)) // '</dc:creator>' // inner%str() // '</office:annotation>')
+    end subroutine comment_start
 
     logical function has_text(d, lo, hi)
         class(document_t), intent(in) :: d
@@ -303,7 +355,9 @@ contains
         character(len=:), allocatable :: style, inner
         type(builder_t) :: note
         associate (x => d%runs(r))
+            if (w%nested == 0) call point_comments(d, w, r, b)
             if (x%change == CHANGE_DELETE .or. r == w%skip_run) return
+            if (w%nested == 0) call comment_turn(d, w, x%comment, b)
             inner = ""
             select case (x%kind)
             case (RUN_TEXT)
@@ -313,7 +367,9 @@ contains
                 if (x%note > 0 .and. x%note <= d%n_notes) then
                     if (allocated(d%notes(x%note)%blocks)) then
                         w%skip_run = note_mark(d, x%note, inner)
+                        w%nested = w%nested + 1
                         call blocks(d, w, d%notes(x%note)%blocks, note)
+                        w%nested = w%nested - 1
                         w%skip_run = 0
                     end if
                     inner = '<text:note text:note-class="' // trim(merge("endnote ", "footnote", &
@@ -971,12 +1027,12 @@ contains
         bottom = sec%bottom
         head = ""
         foot = ""
-        if (has(sec%header_blocks)) then
+        if (any_header(d, sec, .true.)) then
             top = min(sec%header, sec%top - 1)
             head = '<style:header-style><style:header-footer-properties fo:min-height="' // pt(sec%top - top) // &
                 '" fo:margin-bottom="0pt" style:dynamic-spacing="false"/></style:header-style>'
         end if
-        if (has(sec%footer_blocks)) then
+        if (any_header(d, sec, .false.)) then
             bottom = min(sec%footer, sec%bottom - 1)
             foot = '<style:footer-style><style:header-footer-properties fo:min-height="' // &
                 pt(sec%bottom - bottom) // '" fo:margin-top="0pt" style:dynamic-spacing="false"/></style:footer-style>'
@@ -1006,36 +1062,57 @@ contains
     end subroutine new_styles
 
     subroutine master_page(d, w, s, auto)
-        !! The master page with the first section's header and footer, and
-        !! the automatic styles they use (styles.xml's own).
+        !! The master page with the first section's headers and footers (also
+        !! the first page's and even pages' ones where they show), and the
+        !! automatic styles they use (styles.xml's own).
         class(document_t), intent(in) :: d
         type(writer_t), intent(inout) :: w
         character(len=:), allocatable, intent(out) :: s, auto
-        type(builder_t) :: hb, fb
         type(styles_t) :: content
+        type(section_t) :: sec
         content = w%auto
         call new_styles(w%auto, "M")
-        s = '<style:master-page style:name="Standard" style:page-layout-name="pm1">'
         if (allocated(d%sections)) then
-            if (size(d%sections) > 0) then
-                if (allocated(d%sections(1)%header_blocks)) then
-                    if (size(d%sections(1)%header_blocks) > 0) then
-                        call blocks(d, w, d%sections(1)%header_blocks, hb)
-                        s = s // '<style:header>' // hb%str() // '</style:header>'
-                    end if
-                end if
-                if (allocated(d%sections(1)%footer_blocks)) then
-                    if (size(d%sections(1)%footer_blocks) > 0) then
-                        call blocks(d, w, d%sections(1)%footer_blocks, fb)
-                        s = s // '<style:footer>' // fb%str() // '</style:footer>'
-                    end if
-                end if
-            end if
+            if (size(d%sections) > 0) sec = d%sections(1)
+        end if
+        s = '<style:master-page style:name="Standard" style:page-layout-name="pm1">'
+        if (any_header(d, sec, .true.)) then
+            s = s // part("style:header", sec%header_blocks)
+            if (d%even_odd) s = s // part("style:header-left", sec%even_header_blocks)
+            if (sec%title_page) s = s // part("style:header-first", sec%first_header_blocks)
+        end if
+        if (any_header(d, sec, .false.)) then
+            s = s // part("style:footer", sec%footer_blocks)
+            if (d%even_odd) s = s // part("style:footer-left", sec%even_footer_blocks)
+            if (sec%title_page) s = s // part("style:footer-first", sec%first_footer_blocks)
         end if
         s = s // '</style:master-page>'
         auto = w%auto%xml
         w%auto = content
+    contains
+        function part(tag, list) result(x)
+            character(*), intent(in) :: tag
+            integer, allocatable, intent(in) :: list(:)
+            character(len=:), allocatable :: x
+            type(builder_t) :: b
+            if (has(list)) call blocks(d, w, list, b)
+            x = '<' // tag // '>' // b%str() // '</' // tag // '>'
+        end function part
     end subroutine master_page
+
+    logical function any_header(d, sec, header) result(yes)
+        !! Whether a page of the section shows a header (or a footer).
+        class(document_t), intent(in) :: d
+        type(section_t), intent(in) :: sec
+        logical, intent(in) :: header
+        if (header) then
+            yes = has(sec%header_blocks) .or. (d%even_odd .and. has(sec%even_header_blocks)) .or. &
+                (sec%title_page .and. has(sec%first_header_blocks))
+        else
+            yes = has(sec%footer_blocks) .or. (d%even_odd .and. has(sec%even_footer_blocks)) .or. &
+                (sec%title_page .and. has(sec%first_footer_blocks))
+        end if
+    end function any_header
 
     ! --- helpers -------------------------------------------------------------
 
@@ -1085,8 +1162,13 @@ contains
         write (buf, '(f0.2)') v
         s = trim(buf)
         if (s(len(s) - 2:) == ".00") s = s(:len(s) - 3)
-        if (s(1:1) == ".") s = "0" // s
-        if (s(1:2) == "-.") s = "-0" // s(2:)
+        if (len(s) == 0 .or. s == "-") then
+            s = "0"
+        else if (s(1:1) == ".") then
+            s = "0" // s
+        else if (len(s) > 1) then
+            if (s(1:2) == "-.") s = "-0" // s(2:)
+        end if
     end function num
 
     function hex(c) result(s)

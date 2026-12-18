@@ -430,7 +430,8 @@ contains
 
     subroutine check_formatting_written()
         !! Character, paragraph, cell, row and page formatting, a link over
-        !! text and a tab, a header and a note's own number mark written and
+        !! text and a tab, a comment, headers of all pages, the first page and even
+        !! pages, and a note's own number mark written and
         !! read back the same; the mark keeps its font, and no space is added
         !! before text that starts with one.
         type(document_t) :: m
@@ -453,6 +454,7 @@ contains
         r = doc_add_run(m, RUN_TEXT, "Gesperrt " // char(228) // char(184) // char(173), rp)
         r = doc_add_run(m, RUN_TEXT, "link", rprops_t())
         m%runs(r)%link = "https://example.org/"
+        m%runs(r)%comment = 1
         r = doc_add_run(m, RUN_TAB, "", rprops_t())
         m%runs(r)%link = "https://example.org/"
         ! a footnote whose text starts with its own number mark
@@ -491,6 +493,39 @@ contains
         call doc_add_block(m, BLOCK_PARA, h, blocks)
         m%sections(1)%header_blocks = blocks
         m%sections(1)%columns = 2
+        ! the first page's own header and even pages' own footer
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "title page", rprops_t())
+        m%paras(h)%n_runs = 1
+        blocks = [integer ::]
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%sections(1)%first_header_blocks = blocks
+        m%sections(1)%title_page = .true.
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "even", rprops_t())
+        m%paras(h)%n_runs = 1
+        blocks = [integer ::]
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%sections(1)%even_footer_blocks = blocks
+        m%even_odd = .true.
+        ! a comment over the link
+        allocate (m%comments(2))
+        m%n_comments = 2
+        m%comments(1) = comment_t(id=1, author="A. Reviewer")
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "why?", rprops_t())
+        m%paras(h)%n_runs = 1
+        blocks = [integer ::]
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%comments(1)%blocks = blocks
+        ! and one on no text, before the tab
+        m%comments(2) = comment_t(id=2, author="B. Reader", run=3)
+        h = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "here", rprops_t())
+        m%paras(h)%n_runs = 1
+        blocks = [integer ::]
+        call doc_add_block(m, BLOCK_PARA, h, blocks)
+        m%comments(2)%blocks = blocks
         call odt_write(m, "build/test_fortodf_edit/formatting.odt", st)
         call odt_open_file("build/test_fortodf_edit/formatting.odt", back, st)
         call check(st%ok() .and. doc_diff(m, back) == "", "formatting written reads back the same: " // &

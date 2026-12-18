@@ -1884,9 +1884,13 @@ contains
             s = s(:len(s) - 1)
         end do
         if (s(len(s):len(s)) == ".") s = s(:len(s) - 1)
-        if (s(1:1) == ".") s = "0" // s
-        if (s(1:2) == "-.") s = "-0" // s(2:)
-        if (len(s) == 0) s = "0"
+        if (len(s) == 0 .or. s == "-") then
+            s = "0"
+        else if (s(1:1) == ".") then
+            s = "0" // s
+        else if (len(s) > 1) then
+            if (s(1:2) == "-.") s = "-0" // s(2:)
+        end if
     end function num_text
 
 end submodule fortodf_editable
