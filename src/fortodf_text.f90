@@ -30,8 +30,10 @@ module fortodf_text
         NS_TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0", &
         NS_DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", &
         NS_FO = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0", &
-        NS_SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
-    integer, parameter :: N_OFFICE = 1, N_STYLE = 2, N_TEXT = 3, N_TABLE = 4, N_DRAW = 5, NFO = 6, NSVG = 7
+        NS_SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0", &
+        NS_LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"
+    integer, parameter :: N_OFFICE = 1, N_STYLE = 2, N_TEXT = 3, N_TABLE = 4, N_DRAW = 5, NFO = 6, NSVG = 7, &
+        N_LOEXT = 8
     integer, parameter :: EMU_PER_TWIP = 635
     ! the largest sheet LibreOffice opens
     integer, parameter :: MAX_COLS = 16384, MAX_ROWS = 1048576
@@ -68,7 +70,7 @@ module fortodf_text
         !! content and styles XML.
         type(zip_archive_t) :: zip
         type(xml_doc_t) :: xml(2)            ! 1 content.xml, 2 styles.xml
-        integer :: ns(2, 7) = 0
+        integer :: ns(2, 8) = 0
         type(ostyle_t), allocatable :: styles(:)
         integer :: n_styles = 0
         character(len=128), allocatable :: face_names(:), face_families(:)
@@ -94,6 +96,10 @@ module fortodf_text
         character(len=64), allocatable :: region_ids(:), region_authors(:)
         integer, allocatable :: region_kinds(:), region_nodes(:)
         integer :: change_now = CHANGE_NONE
+        ! the comment whose range is being read, and the names of the
+        ! comments' ranges by comment
+        integer :: comment_now = 0
+        character(len=64), allocatable :: comment_names(:)
         character(len=64) :: author_now = ""
     contains
         procedure :: image => odt_image
@@ -264,6 +270,7 @@ contains
             d%ns(k, N_DRAW) = xml_ns_number(d%xml(k), NS_DRAW)
             d%ns(k, NFO) = xml_ns_number(d%xml(k), NS_FO)
             d%ns(k, NSVG) = xml_ns_number(d%xml(k), NS_SVG)
+            d%ns(k, N_LOEXT) = xml_ns_number(d%xml(k), NS_LOEXT)
         end do
         call settings(d)
         allocate (d%styles(64), d%face_names(0), d%face_families(0), d%counters(0))
@@ -1036,7 +1043,8 @@ contains
             end do
         end if
         s = section_t()
-        allocate (s%header_blocks(0), s%footer_blocks(0))
+        allocate (s%header_blocks(0), s%footer_blocks(0), s%first_header_blocks(0), s%first_footer_blocks(0), &
+            s%even_header_blocks(0), s%even_footer_blocks(0))
         s%header_part = ""
         s%footer_part = ""
         head_h = 0
@@ -1077,6 +1085,17 @@ contains
                 call blocks_of(d, k, c, s%footer_blocks, 0)
                 s%footer_part = "footer"
             end if
+            ! even (left) pages' and the first page's own, where shown
+            c = variant(k, m, "header-left")
+            if (c > 0 .and. head_h > 0) call blocks_of(d, k, c, s%even_header_blocks, 0)
+            j = variant(k, m, "footer-left")
+            if (j > 0 .and. foot_h > 0) call blocks_of(d, k, j, s%even_footer_blocks, 0)
+            d%even_odd = (c > 0 .and. head_h > 0) .or. (j > 0 .and. foot_h > 0)
+            c = variant(k, m, "header-first")
+            if (c > 0 .and. head_h > 0) call blocks_of(d, k, c, s%first_header_blocks, 0)
+            j = variant(k, m, "footer-first")
+            if (j > 0 .and. foot_h > 0) call blocks_of(d, k, j, s%first_footer_blocks, 0)
+            s%title_page = (c > 0 .and. head_h > 0) .or. (j > 0 .and. foot_h > 0)
         end if
         ! the header stands at the page layout's top margin and the body
         ! below it; Word's model keeps the header's distance from the edge
@@ -1087,6 +1106,18 @@ contains
         s%top = mt + head_h
         s%bottom = mb + foot_h
         k = doc_add_section(d, s)
+    contains
+        integer function variant(k, m, name) result(c)
+            !! A master page's header or footer variant (also LibreOffice's
+            !! older one), unless it shows the default one.
+            integer, intent(in) :: k, m
+            character(*), intent(in) :: name
+            c = find(d, k, d%styles(m)%node, N_STYLE, name)
+            if (c == 0) c = find(d, k, d%styles(m)%node, N_LOEXT, name)
+            if (c > 0) then
+                if (attr(d, k, c, "style:display") == "false") c = 0
+            end if
+        end function variant
     end subroutine page_setup
 
     integer function header_room(d, k, hs, header) result(h)
@@ -1514,8 +1545,13 @@ contains
                             d%author_now = saved_author
                         end if
                     end if
-                case ("bookmark", "bookmark-start", "bookmark-end", "soft-page-break", "annotation", &
-                    "annotation-end", "reference-mark", "reference-mark-start", "reference-mark-end", &
+                case ("annotation")
+                    if (is(d, k, c, N_OFFICE, "annotation")) call annotation(d, k, c)
+                case ("annotation-end")
+                    if (d%comment_now > 0) then
+                        if (trim(d%comment_names(d%comment_now)) == attr(d, k, c, "office:name")) d%comment_now = 0
+                    end if
+                case ("bookmark", "bookmark-start", "bookmark-end", "soft-page-break", "reference-mark", "reference-mark-start", "reference-mark-end", &
                     "toc-mark", "alphabetical-index-mark", "sequence-decls", "tracked-changes")
                     continue
                 case default
@@ -1523,6 +1559,12 @@ contains
                     call runs_of(d, k, c, rp, link, space)
                 end select
             end select
+            ! the runs made here in the comment's range
+            if (d%comment_now > 0) then
+                do j = n0 + 1, d%n_runs
+                    if (d%runs(j)%comment == 0) d%runs(j)%comment = d%comment_now
+                end do
+            end if
             ! the runs made here in the change being read
             if (d%change_now /= CHANGE_NONE) then
                 do j = n0 + 1, d%n_runs
@@ -1606,6 +1648,37 @@ contains
         call pend(d, 1, n, k, c)
     end function note_of
 
+    subroutine annotation(d, k, c)
+        !! A comment: its author, its text (read with the paragraph's
+        !! pending parts) and, where named, the range up to its end mark.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: k, c
+        type(comment_t), allocatable :: grown(:)
+        integer :: j
+        if (.not. allocated(d%comments)) allocate (d%comments(4))
+        if (.not. allocated(d%comment_names)) allocate (d%comment_names(4))
+        if (d%n_comments == size(d%comments)) then
+            allocate (grown(max(4, 2 * d%n_comments)))
+            grown(1:d%n_comments) = d%comments(1:d%n_comments)
+            call move_alloc(grown, d%comments)
+        end if
+        if (size(d%comment_names) < size(d%comments)) d%comment_names = [character(len=64) :: d%comment_names, &
+            (" ", j = 1, size(d%comments) - size(d%comment_names))]
+        d%n_comments = d%n_comments + 1
+        d%comments(d%n_comments) = comment_t(id=d%n_comments, run=d%n_runs + 1)
+        allocate (d%comments(d%n_comments)%blocks(0))
+        d%comment_names(d%n_comments) = attr(d, k, c, "office:name")
+        j = d%xml(k)%nodes(c)%first
+        do while (j > 0)
+            if (d%xml(k)%nodes(j)%kind == XML_ELEMENT) then
+                if (xml_local(d%xml(k), j) == "creator") d%comments(d%n_comments)%author = xml_content(d%xml(k), j)
+            end if
+            j = d%xml(k)%nodes(j)%next
+        end do
+        call pend(d, 3, d%n_comments, k, c)
+        if (len_trim(d%comment_names(d%n_comments)) > 0) d%comment_now = d%n_comments
+    end subroutine annotation
+
     subroutine pend(d, kind, index, k, c)
         type(odt_t), intent(inout) :: d
         integer, intent(in) :: kind, index, k, c
@@ -1624,11 +1697,13 @@ contains
         !! The notes and text boxes pended since `first`: their blocks.
         type(odt_t), intent(inout) :: d
         integer, intent(in) :: first
-        integer :: j, kind, idx, k, c, body, first_para, last, j2
+        integer :: j, kind, idx, k, c, body, first_para, last, j2, saved
         type(rprops_t) :: crp
         character(len=:), allocatable :: lead, gap
         integer, allocatable :: blocks(:)
         last = d%n_pending
+        saved = d%comment_now
+        d%comment_now = 0
         do j = first, last
             kind = d%pending(1, j)
             idx = d%pending(2, j)
@@ -1656,6 +1731,11 @@ contains
                 end if
                 call insert_run(d, first_para, xml_content(d%xml(k), find(d, k, c, N_TEXT, "note-citation")) // &
                     gap, crp)
+            else if (kind == 3) then
+                allocate (blocks(0))
+                call blocks_of(d, k, c, blocks, 1)
+                d%comments(idx)%blocks = blocks
+                deallocate (blocks)
             else
                 allocate (blocks(0))
                 call blocks_of(d, k, c, blocks, 1)
@@ -1663,6 +1743,7 @@ contains
                 deallocate (blocks)
             end if
         end do
+        d%comment_now = saved
         d%n_pending = first - 1
     end subroutine read_pending
 
