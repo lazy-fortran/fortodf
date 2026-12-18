@@ -1306,6 +1306,7 @@ contains
             end if
         end if
         d%paras(p)%list = ls
+        d%paras(p)%pp%ilvl = level - 1
         if (.not. labelled) return
         select case (followed)
         case ("space"); d%paras(p)%label_suffix = "space"
