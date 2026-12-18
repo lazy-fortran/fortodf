@@ -12,7 +12,7 @@ submodule (fortodf_text) fortodf_editable
     !! whitespace collapsing removed left out. Splitting, joining, deleting
     !! and formatting are such walks over parts of paragraphs.
     use fortstd, only: STD_ERR_ARGUMENT, to_lower, write_file, str_to_bytes, builder_t
-    use fortstd_xml, only: xml_patch_t, xml_serialize, xml_escape, xml_name
+    use fortstd_xml, only: xml_patch_t, xml_serialize, xml_escape, xml_name, xml_ns_number
     use fortzip, only: zip_writer_t, zip_add, zip_copy, zip_finish
     use fortodf_xmltext, only: encode
     use fortdoc_edit, only: PROP_BOLD, PROP_ITALIC, PROP_UNDERLINE, PROP_STRIKE, PROP_SIZE, PROP_COLOR, &
@@ -36,6 +36,8 @@ submodule (fortodf_text) fortodf_editable
         type(edit_place_t) :: wrap_from, wrap_to
         ! the inserted text is markup (a frame), not text to encode
         logical :: raw = .false.
+        ! elements left out (change marks a review removes)
+        integer :: drop(4) = 0
     end type walk_t
 
     character(*), parameter :: NOT_YET = "not yet supported for OpenDocument texts"
@@ -52,29 +54,46 @@ contains
         character(*), intent(in), optional :: author
         type(walk_t) :: w
         type(edit_place_t) :: p
-        if (present(author)) then
-            st = status_fail(STD_ERR_ARGUMENT, "tracked changes are " // NOT_YET)
-            return
-        end if
+        type(xml_patch_t), allocatable :: patches(:)
+        character(len=:), allocatable :: id
+        logical :: own
         if (index(text, achar(12)) > 0) then
-            call insert_breaks(d, at, text, st)
+            call insert_breaks(d, at, text, st, author)
             return
         end if
         p = normal(d, at)
         if (.not. para_ok(d, p%para, st)) return
+        own = .false.
         if (p%run > 0) then
             if (.not. text_like(d, p%para, p%run)) then
                 st = status_fail(STD_ERR_ARGUMENT, "generated text cannot be edited")
                 return
             end if
+            if (d%runs(p%run)%change == CHANGE_DELETE) then
+                st = status_fail(STD_ERR_ARGUMENT, "deleted text cannot be edited")
+                return
+            end if
+            ! typing into one's own insertion goes on with it
+            if (present(author)) own = d%runs(p%run)%change == CHANGE_INSERT .and. &
+                trim(d%runs(p%run)%author) == author
         end if
         w = whole()
         w%at = p
         w%insert = text
-        call rewrite(d, p%para, w, st)
+        if (.not. present(author) .or. own) then
+            call rewrite(d, p%para, w, st)
+            return
+        end if
+        if (.not. tracked_ok(d, p%para, st)) return
+        allocate (patches(0))
+        call change_region(d, "insertion", author, "", id, patches)
+        w%raw = .true.
+        w%insert = change_mark("change-start", id) // encode(text, prefix_of(d, 1)) // change_mark("change-end", id)
+        patches = [patches, para_patch(d, p%para, w)]
+        call commit(d, 1, patches, st)
     end subroutine odt_e_insert
 
-    subroutine insert_breaks(d, at, text, st)
+    subroutine insert_breaks(d, at, text, st, author)
         !! Text with page breaks (form feeds): the paragraph split at each,
         !! the part after it breaking the page before, as OpenDocument has
         !! page breaks only before paragraphs.
@@ -82,6 +101,7 @@ contains
         type(edit_place_t), intent(in) :: at
         character(*), intent(in) :: text
         type(status_t), intent(out) :: st
+        character(*), intent(in), optional :: author
         type(edit_place_t) :: p
         character(len=:), allocatable :: rest
         integer :: para, idx, j, k, next, ff
@@ -93,14 +113,14 @@ contains
         do
             ff = index(rest, achar(12))
             if (ff == 0) then
-                if (len(rest) > 0) call d%insert(doc_place_at(d, para, idx), rest, st)
+                if (len(rest) > 0) call d%insert(doc_place_at(d, para, idx), rest, st, author)
                 return
             end if
-            if (ff > 1) call d%insert(doc_place_at(d, para, idx), rest(:ff - 1), st)
+            if (ff > 1) call d%insert(doc_place_at(d, para, idx), rest(:ff - 1), st, author)
             if (.not. st%ok()) return
             idx = idx + ff - 1
             k = d%paras(para)%part
-            call d%split(doc_place_at(d, para, idx), st)
+            call d%split(doc_place_at(d, para, idx), st, author)
             if (.not. st%ok()) return
             ! the new paragraph: the first after the split one's element (in
             ! a list, in the next item)
@@ -128,10 +148,6 @@ contains
         type(walk_t) :: w
         type(xml_patch_t) :: patch(1)
         integer :: k, pa, pb
-        if (present(author)) then
-            st = status_fail(STD_ERR_ARGUMENT, "tracked changes are " // NOT_YET)
-            return
-        end if
         a = normal(d, from)
         b = normal(d, to)
         if (later(a, b)) then
@@ -140,6 +156,14 @@ contains
         end if
         if (.not. para_ok(d, a%para, st)) return
         if (.not. para_ok(d, b%para, st)) return
+        if (present(author)) then
+            ! deleting one's own insertion removes it; anything else is a
+            ! tracked deletion
+            if (.not. own_insertion(d, a, b, author)) then
+                call tracked_delete(d, a, b, author, st)
+                return
+            end if
+        end if
         if (a%para == b%para) then
             w%n = 2
             w%from = [edit_place_t(a%para, AT_START, 0), b]
@@ -182,17 +206,25 @@ contains
         type(edit_place_t) :: p
         type(xml_patch_t) :: patch(1)
         integer :: k, pe, li
-        character(len=:), allocatable :: second
-        if (present(author)) then
-            st = status_fail(STD_ERR_ARGUMENT, "tracked changes are " // NOT_YET)
-            return
-        end if
+        character(len=:), allocatable :: second, start_mark, end_mark, id
+        type(xml_patch_t), allocatable :: patches(:)
         p = normal(d, at)
         if (.not. para_ok(d, p%para, st)) return
         k = d%paras(p%para)%part
         pe = d%paras(p%para)%node
+        allocate (patches(0))
+        start_mark = ""
+        end_mark = ""
+        if (present(author)) then
+            ! a tracked paragraph mark: an insertion from the end of the first
+            ! part to the start of the second
+            if (.not. tracked_ok(d, p%para, st)) return
+            call change_region(d, "insertion", author, "", id, patches)
+            start_mark = change_mark("change-start", id)
+            end_mark = change_mark("change-end", id)
+        end if
         associate (x => d%xml(k))
-            second = without_ids(open_tag(x, pe)) // walked(d, p%para, part_of(p%para, p, AT_END)) // &
+            second = without_ids(open_tag(x, pe)) // end_mark // walked(d, p%para, part_of(p%para, p, AT_END)) // &
                 close_tag(x, pe)
             li = x%nodes(pe)%parent
             if (xml_local(x, li) == "list-item" .and. last_element(x, li) == pe) &
@@ -200,10 +232,11 @@ contains
                 second
             patch(1)%lo = x%nodes(pe)%open_lo
             patch(1)%hi = x%nodes(pe)%close_hi
-            patch(1)%text = open_tag(x, pe) // walked(d, p%para, part_of(p%para, AT_START, p)) // &
+            patch(1)%text = open_tag(x, pe) // walked(d, p%para, part_of(p%para, AT_START, p)) // start_mark // &
                 close_tag(x, pe) // second
         end associate
-        call commit(d, k, patch, st)
+        patches = [patches, patch(1)]
+        call commit(d, k, patches, st)
     end subroutine odt_e_split
 
     module subroutine odt_e_format(d, from, to, prop, value, st)
@@ -437,11 +470,27 @@ contains
     end subroutine odt_e_list
 
     module subroutine odt_e_review(d, accept, first, last, st)
+        !! Tracked insertions and deletions in paragraphs first..last (0 and
+        !! 0: all) accepted or rejected, one changed region after another.
         class(odt_t), intent(inout) :: d
         logical, intent(in) :: accept
         integer, intent(in) :: first, last
         type(status_t), intent(out) :: st
-        st = status_fail(STD_ERR_ARGUMENT, "tracked changes are " // NOT_YET)
+        integer :: g, rounds
+        logical :: done
+        st = status_t()
+        do rounds = 1, 100000
+            done = .true.
+            do g = 1, size(d%region_ids)
+                if (d%region_kinds(g) == CHANGE_NONE) cycle
+                if (.not. in_range(d, g, first, last)) cycle
+                call review_region(d, g, accept, st)
+                if (.not. st%ok()) return
+                done = .false.
+                exit
+            end do
+            if (done) return
+        end do
     end subroutine odt_e_review
 
     module subroutine odt_e_insert_picture(d, at, bytes, ext, cx, cy, st)
@@ -811,9 +860,16 @@ contains
             if (element) then
                 raw = d%xml(d%runs(r)%part)%text(d%xml(d%runs(r)%part)%nodes(d%runs(r)%node)%open_lo: &
                     end_of(d%xml(d%runs(r)%part), d%runs(r)%node))
-                if (at == 0) s = s // inserted(w, tp)
+                ! the insertion goes in once, in the first part that holds it
+                if (at == 0) then
+                    s = s // inserted(w, tp)
+                    at = -1
+                end if
                 if (hi > lo) s = s // wrapped(raw, r, w, lo, hi, n, tp)
-                if (at == 1) s = s // inserted(w, tp)
+                if (at == 1 .and. hi >= 1) then
+                    s = s // inserted(w, tp)
+                    at = -1
+                end if
             else if (allocated(w%wrap)) then
                 wlo = max(lo, bound(w%wrap_from, r, n))
                 whi = min(hi, bound(w%wrap_to, r, n))
@@ -825,8 +881,10 @@ contains
                 end if
             else if (at >= lo .and. at <= hi .and. w%raw) then
                 s = s // encode(text(lo + 1:at), tp) // ins // encode(text(at + 1:hi), tp)
+                at = -1
             else if (at >= lo .and. at <= hi) then
                 s = s // encode(text(lo + 1:at) // ins // text(at + 1:hi), tp)
+                at = -1
             else
                 s = s // encode(text(lo + 1:hi), tp)
             end if
@@ -869,8 +927,17 @@ contains
         integer, intent(in) :: para, k, c
         type(walk_t), intent(in) :: w
         integer :: j, s
+        character(len=:), allocatable :: local
         s = d%xml(k)%nodes(c)%open_lo
         kept = .false.
+        if (any(w%drop == c)) return
+        ! a change mark stays where the walk cuts text around it: the change
+        ! it bounds goes on outside the cut
+        local = xml_local(d%xml(k), c)
+        if (local == "change-start" .or. local == "change-end" .or. local == "change") then
+            kept = s >= byte_of(d, k, w%from(1)) .and. s < byte_of(d, k, w%to(w%n))
+            return
+        end if
         do j = 1, w%n
             if (s >= byte_of(d, k, w%from(j)) .and. s < byte_of(d, k, w%to(j))) kept = .true.
         end do
@@ -1176,6 +1243,318 @@ contains
         character(len=:), allocatable :: t
         t = "<" // new // tag(len(old) + 2:)
     end function rename
+
+    ! --- tracked changes ------------------------------------------------------
+
+    logical function own_insertion(d, a, b, author)
+        !! All text between two places is the author's own tracked insertion.
+        class(odt_t), intent(in) :: d
+        type(edit_place_t), intent(in) :: a, b
+        character(*), intent(in) :: author
+        integer :: r, lo, hi
+        own_insertion = .false.
+        if (a%para /= b%para .or. a%run <= 0 .or. b%run <= 0) return
+        lo = a%run
+        ! a place at a run's end stands before the next run
+        if (a%offset >= doc_run_length(d, lo) .and. lo < b%run) lo = lo + 1
+        hi = b%run
+        if (b%offset == 0 .and. hi > lo) hi = hi - 1
+        do r = lo, hi
+            if (d%runs(r)%change /= CHANGE_INSERT .or. trim(d%runs(r)%author) /= author) return
+        end do
+        own_insertion = .true.
+    end function own_insertion
+
+    subroutine tracked_delete(d, a, b, author, st)
+        !! The text between two places replaced by a change mark, the text
+        !! itself kept in a deletion region; across paragraphs the first and
+        !! the last are joined at the mark, the deleted paragraphs kept whole.
+        class(odt_t), intent(inout) :: d
+        type(edit_place_t), intent(in) :: a, b
+        character(*), intent(in) :: author
+        type(status_t), intent(out) :: st
+        type(xml_patch_t), allocatable :: patches(:)
+        type(walk_t) :: w
+        character(len=:), allocatable :: id, content, tp
+        integer :: pa, pb
+        if (.not. tracked_ok(d, a%para, st)) return
+        if (.not. tracked_ok(d, b%para, st)) return
+        tp = prefix_of(d, 1)
+        allocate (patches(0))
+        pa = d%paras(a%para)%node
+        pb = d%paras(b%para)%node
+        associate (x => d%xml(1))
+            if (a%para == b%para) then
+                content = "<" // tp // ":p>" // walked(d, a%para, part_of(a%para, a, b)) // "</" // tp // ":p>"
+            else
+                if (x%nodes(pa)%parent /= x%nodes(pb)%parent) then
+                    st = status_fail(STD_ERR_ARGUMENT, "paragraphs in different elements cannot be joined")
+                    return
+                end if
+                content = "<" // tp // ":p>" // walked(d, a%para, part_of(a%para, a, AT_END)) // "</" // tp // ":p>"
+                if (x%nodes(pb)%open_lo > x%nodes(pa)%close_hi + 1) &
+                    content = content // x%text(x%nodes(pa)%close_hi + 1:x%nodes(pb)%open_lo - 1)
+                content = content // "<" // tp // ":p>" // walked(d, b%para, part_of(b%para, AT_START, b)) // &
+                    "</" // tp // ":p>"
+            end if
+            call change_region(d, "deletion", author, content, id, patches)
+            if (a%para == b%para) then
+                w%n = 2
+                w%from = [edit_place_t(a%para, AT_START, 0), b]
+                w%to = [a, edit_place_t(a%para, AT_END, 0)]
+                w%at = a
+                w%raw = .true.
+                w%insert = change_mark("change", id)
+                if (a%run <= 0) then
+                    ! at the paragraph's start: the mark before its content
+                    w%at = edit_place_t(a%para, d%paras(a%para)%first_run, 0)
+                end if
+                patches = [patches, para_patch(d, a%para, w)]
+            else
+                patches = [patches, patch_of(x%nodes(pa)%open_lo, x%nodes(pb)%close_hi, open_tag(x, pa) // &
+                    walked(d, a%para, part_of(a%para, AT_START, a)) // change_mark("change", id) // &
+                    walked(d, b%para, part_of(b%para, b, AT_END)) // close_tag(x, pa))]
+            end if
+        end associate
+        call commit(d, 1, patches, st)
+    end subroutine tracked_delete
+
+    logical function tracked_ok(d, para, st)
+        !! Changes are tracked in the text's body (content.xml).
+        class(odt_t), intent(in) :: d
+        integer, intent(in) :: para
+        type(status_t), intent(out) :: st
+        tracked_ok = d%paras(para)%part == 1
+        if (.not. tracked_ok) st = status_fail(STD_ERR_ARGUMENT, "changes in headers and footers are not tracked")
+    end function tracked_ok
+
+    subroutine change_region(d, kind, author, content, id, patches)
+        !! A new changed region (an insertion or a deletion with its content)
+        !! by the author now, at the end of the text's tracked changes, which
+        !! are made where it has none; its id.
+        class(odt_t), intent(in) :: d
+        character(*), intent(in) :: kind, author, content
+        character(len=:), allocatable, intent(out) :: id
+        type(xml_patch_t), allocatable, intent(inout) :: patches(:)
+        character(len=:), allocatable :: reg, tp
+        integer :: n, body, otext, tc
+        n = 1
+        do
+            id = "ct" // num_text(real(n))
+            if (index(d%xml(1)%text, '"' // id // '"') == 0) exit
+            n = n + 1
+        end do
+        tp = prefix_of(d, 1)
+        reg = "<" // tp // ':changed-region xml:id="' // id // '" ' // tp // ':id="' // id // '"><' // tp // ":" // &
+            kind // "><office:change-info><dc:creator>" // xml_escape(author) // "</dc:creator><dc:date>" // &
+            iso_now() // "</dc:date></office:change-info>" // content // "</" // tp // ":" // kind // "></" // tp // &
+            ":changed-region>"
+        associate (x => d%xml(1))
+            ! the Dublin Core namespace of the author and date, where missing
+            if (xml_ns_number(x, "http://purl.org/dc/elements/1.1/") == 0) &
+                patches = [patches, patch_of(x%nodes(x%root)%open_hi, x%nodes(x%root)%open_hi - 1, &
+                ' xmlns:dc="http://purl.org/dc/elements/1.1/"')]
+            body = find(d, 1, x%root, N_OFFICE, "body")
+            otext = find(d, 1, body, N_OFFICE, "text")
+            tc = find(d, 1, otext, N_TEXT, "tracked-changes")
+            if (tc > 0) then
+                if (x%nodes(tc)%close_lo == x%nodes(tc)%open_lo) then
+                    patches = [patches, patch_of(x%nodes(tc)%open_lo, x%nodes(tc)%close_hi, open_tag(x, tc) // reg // &
+                        close_tag(x, tc))]
+                else
+                    patches = [patches, patch_of(x%nodes(tc)%close_lo, x%nodes(tc)%close_lo - 1, reg)]
+                end if
+            else
+                patches = [patches, patch_of(x%nodes(otext)%open_hi + 1, x%nodes(otext)%open_hi, "<" // tp // &
+                    ":tracked-changes>" // reg // "</" // tp // ":tracked-changes>")]
+            end if
+        end associate
+    end subroutine change_region
+
+    function change_mark(local, id) result(s)
+        character(*), intent(in) :: local, id
+        character(len=:), allocatable :: s
+        s = '<text:' // local // ' text:change-id="' // id // '"/>'
+    end function change_mark
+
+    function iso_now() result(s)
+        !! The time now as xsd:dateTime.
+        character(len=:), allocatable :: s
+        integer :: v(8)
+        character(len=19) :: buf
+        call date_and_time(values=v)
+        write (buf, '(i4.4,"-",i2.2,"-",i2.2,"T",i2.2,":",i2.2,":",i2.2)') v(1), v(2), v(3), v(5), v(6), v(7)
+        s = buf
+    end function iso_now
+
+    integer function find_mark(d, id, local) result(m)
+        !! The change mark of region id (change-start, change-end, change).
+        class(odt_t), intent(in) :: d
+        character(*), intent(in) :: id, local
+        do m = 1, d%xml(1)%n
+            if (d%xml(1)%nodes(m)%kind /= XML_ELEMENT) cycle
+            if (xml_local(d%xml(1), m) /= local) cycle
+            if (attr(d, 1, m, "text:change-id") == id) return
+        end do
+        m = 0
+    end function find_mark
+
+    integer function para_of_node(d, e) result(p)
+        !! The paragraph whose element holds node e, 0 if none.
+        class(odt_t), intent(in) :: d
+        integer, intent(in) :: e
+        integer :: a
+        p = 0
+        a = e
+        do while (a > 0)
+            if (d%xml(1)%nodes(a)%kind == XML_ELEMENT) then
+                if (xml_local(d%xml(1), a) == "p" .or. xml_local(d%xml(1), a) == "h") exit
+            end if
+            a = d%xml(1)%nodes(a)%parent
+        end do
+        if (a == 0) return
+        do p = 1, d%n_paras
+            if (d%paras(p)%part == 1 .and. d%paras(p)%node == a) return
+        end do
+        p = 0
+    end function para_of_node
+
+    type(edit_place_t) function place_before(d, para, e) result(p)
+        !! The place just before element e in paragraph para: the start of
+        !! the first run after it, else the paragraph's end.
+        class(odt_t), intent(in) :: d
+        integer, intent(in) :: para, e
+        integer :: r
+        p = edit_place_t(para, AT_END, 0)
+        do r = d%paras(para)%first_run, d%paras(para)%first_run + d%paras(para)%n_runs - 1
+            if (d%runs(r)%part /= 1 .or. d%runs(r)%node <= 0) cycle
+            if (d%xml(1)%nodes(d%runs(r)%node)%open_lo > d%xml(1)%nodes(e)%open_lo) then
+                p = edit_place_t(para, r, 0)
+                return
+            end if
+        end do
+    end function place_before
+
+    logical function in_range(d, g, first, last)
+        !! Region g has a mark in paragraphs first..last (0 and 0: any).
+        class(odt_t), intent(in) :: d
+        integer, intent(in) :: g, first, last
+        integer :: m, p
+        character(len=:), allocatable :: id
+        in_range = first == 0 .and. last == 0
+        if (in_range) return
+        id = trim(d%region_ids(g))
+        m = find_mark(d, id, "change-start")
+        if (m == 0) m = find_mark(d, id, "change")
+        if (m == 0) return
+        p = para_of_node(d, m)
+        in_range = p >= first .and. p <= last
+    end function in_range
+
+    subroutine review_region(d, g, accept, st)
+        !! Region g accepted or rejected: its marks and the region go, and a
+        !! rejected insertion's text, or a rejected deletion's text comes back.
+        class(odt_t), intent(inout) :: d
+        integer, intent(in) :: g
+        logical, intent(in) :: accept
+        type(status_t), intent(out) :: st
+        type(xml_patch_t), allocatable :: patches(:)
+        type(walk_t) :: w
+        character(len=:), allocatable :: id, inner
+        integer :: s1, e1, c1, p1, p2, reg, j, n, first_p, last_p, pe
+        allocate (patches(0))
+        id = trim(d%region_ids(g))
+        reg = d%xml(1)%nodes(d%region_nodes(g))%parent
+        associate (x => d%xml(1))
+            patches = [patches, patch_of(x%nodes(reg)%open_lo, x%nodes(reg)%close_hi, "")]
+            if (d%region_kinds(g) == CHANGE_INSERT) then
+                s1 = find_mark(d, id, "change-start")
+                e1 = find_mark(d, id, "change-end")
+                if (accept .or. s1 == 0 .or. e1 == 0) then
+                    if (s1 > 0) patches = [patches, patch_of(x%nodes(s1)%open_lo, end_of(x, s1), "")]
+                    if (e1 > 0) patches = [patches, patch_of(x%nodes(e1)%open_lo, end_of(x, e1), "")]
+                else
+                    p1 = para_of_node(d, s1)
+                    p2 = para_of_node(d, e1)
+                    if (p1 == 0 .or. p2 == 0) then
+                        st = status_fail(STD_ERR_ARGUMENT, "an insertion outside paragraphs")
+                        return
+                    end if
+                    if (p1 == p2) then
+                        w%n = 2
+                        w%from = [edit_place_t(p1, AT_START, 0), place_before(d, p1, e1)]
+                        w%to = [place_before(d, p1, s1), edit_place_t(p1, AT_END, 0)]
+                        w%drop(1:2) = [s1, e1]
+                        patches = [patches, para_patch(d, p1, w)]
+                    else
+                        if (x%nodes(d%paras(p1)%node)%parent /= x%nodes(d%paras(p2)%node)%parent) then
+                            st = status_fail(STD_ERR_ARGUMENT, "an insertion across elements")
+                            return
+                        end if
+                        w = part_of(p1, AT_START, place_before(d, p1, s1))
+                        w%drop(1) = s1
+                        inner = walked(d, p1, w)
+                        w = part_of(p2, place_before(d, p2, e1), AT_END)
+                        w%drop(1) = e1
+                        pe = d%paras(p1)%node
+                        patches = [patches, patch_of(x%nodes(pe)%open_lo, x%nodes(d%paras(p2)%node)%close_hi, &
+                            open_tag(x, pe) // inner // walked(d, p2, w) // close_tag(x, pe))]
+                    end if
+                end if
+            else
+                c1 = find_mark(d, id, "change")
+                if (c1 > 0) then
+                    if (accept) then
+                        patches = [patches, patch_of(x%nodes(c1)%open_lo, end_of(x, c1), "")]
+                    else
+                        ! the deleted paragraphs: one goes back into the line,
+                        ! several split the paragraph at the mark
+                        n = 0
+                        first_p = 0
+                        last_p = 0
+                        j = x%nodes(d%region_nodes(g))%first
+                        do while (j > 0)
+                            if (x%nodes(j)%kind == XML_ELEMENT) then
+                                if (xml_local(x, j) == "p" .or. xml_local(x, j) == "h") then
+                                    n = n + 1
+                                    if (first_p == 0) first_p = j
+                                    last_p = j
+                                end if
+                            end if
+                            j = x%nodes(j)%next
+                        end do
+                        if (n <= 1) then
+                            inner = ""
+                            if (first_p > 0) inner = inside(x, first_p)
+                            patches = [patches, patch_of(x%nodes(c1)%open_lo, end_of(x, c1), inner)]
+                        else
+                            p1 = para_of_node(d, c1)
+                            pe = d%paras(p1)%node
+                            w = part_of(p1, AT_START, place_before(d, p1, c1))
+                            w%drop(1) = c1
+                            inner = open_tag(x, pe) // walked(d, p1, w) // inside(x, first_p) // close_tag(x, pe)
+                            if (x%nodes(last_p)%open_lo > x%nodes(first_p)%close_hi + 1) inner = inner // &
+                                x%text(x%nodes(first_p)%close_hi + 1:x%nodes(last_p)%open_lo - 1)
+                            w = part_of(p1, place_before(d, p1, c1), AT_END)
+                            w%drop(1) = c1
+                            inner = inner // without_ids(open_tag(x, pe)) // inside(x, last_p) // walked(d, p1, w) // &
+                                close_tag(x, pe)
+                            patches = [patches, patch_of(x%nodes(pe)%open_lo, x%nodes(pe)%close_hi, inner)]
+                        end if
+                    end if
+                end if
+            end if
+        end associate
+        call commit(d, 1, patches, st)
+    contains
+        function inside(x, e) result(t)
+            type(xml_doc_t), intent(in) :: x
+            integer, intent(in) :: e
+            character(len=:), allocatable :: t
+            t = ""
+            if (x%nodes(e)%close_lo > x%nodes(e)%open_hi + 1) t = x%text(x%nodes(e)%open_hi + 1:x%nodes(e)%close_lo - 1)
+        end function inside
+    end subroutine review_region
 
     ! --- helpers -------------------------------------------------------------
 

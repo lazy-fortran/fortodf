@@ -273,9 +273,60 @@ contains
         call check(st%ok() .and. size(e%body) == n + 1 .and. doc_para_text(e, p) == " " .and. &
             e%paras(e%blocks(e%body(3))%index)%pp%page_break_before == 1 .and. &
             doc_para_text(e, e%blocks(e%body(3))%index) == "yz a  c1", "a page break splits the paragraph")
-        call e%insert(edit_place_t(p, 0, 0), "x", st, author="Tester")
-        call check(.not. st%ok(), "tracked changes are refused for now")
+        call check_tracked(original)
     end subroutine check_editing
+
+    subroutine check_tracked(original)
+        !! Typing, deleting and Enter as tracked changes, saved and read
+        !! back, opened by LibreOffice, then rejected and accepted.
+        integer(int8), intent(in) :: original(:)
+        type(odt_t) :: o, back
+        type(status_t) :: st
+        integer :: p, n, r
+        character(len=:), allocatable :: dir
+        dir = "build/test_fortodf_edit"
+        call odt_open(original, o, st)
+        p = o%blocks(o%body(2))%index
+        n = size(o%body)
+        call o%insert(doc_place_at(o, p, 2), "new ", st, author="Tester")
+        r = o%paras(p)%first_run
+        call check(st%ok() .and. doc_para_text(o, p) == "a new b  c1" .and. &
+            any(o%runs(r:r + o%paras(p)%n_runs - 1)%change == CHANGE_INSERT .and. &
+            o%runs(r:r + o%paras(p)%n_runs - 1)%author == "Tester"), "typing as a tracked insertion")
+        call o%insert(doc_place_at(o, p, 5), "er", st, author="Tester")
+        call check(st%ok() .and. doc_para_text(o, p) == "a newer b  c1" .and. &
+            count(o%runs(r:r + o%paras(p)%n_runs - 1)%change == CHANGE_INSERT) == 1, &
+            "typing on in one's own insertion")
+        call o%delete(doc_place_at(o, p, 9), doc_place_at(o, p, 10), st, author="Tester")
+        r = o%paras(p)%first_run
+        call check(st%ok() .and. doc_para_text(o, p) == "a newer b c1" .and. &
+            any(o%runs(r:r + o%paras(p)%n_runs - 1)%change == CHANGE_DELETE), "deleting as a tracked deletion")
+        call o%delete(doc_place_at(o, p, 2), doc_place_at(o, p, 4), st, author="Tester")
+        call check(st%ok() .and. doc_para_text(o, p) == "a wer b c1", "deleting one's own insertion removes it")
+        call o%split(doc_place_at(o, p, 1), st, author="Tester")
+        call check(st%ok() .and. size(o%body) == n + 1 .and. o%paras(p)%mark_change == CHANGE_INSERT, &
+            "Enter as a tracked paragraph mark")
+        call o%save(dir // "/tracked.odt", st)
+        call odt_open_file(dir // "/tracked.odt", back, st)
+        call check(st%ok() .and. doc_diff(o, back) == "" .and. count(back%runs(1:back%n_runs)%change /= 0) == &
+            count(o%runs(1:o%n_runs)%change /= 0), "the tracked changes saved and read back")
+        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        if (n == 0) then
+            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt tracked.odt " // &
+                "> /dev/null 2>&1 && test -s tracked.txt", exitstat=n)
+            call check(n == 0, "LibreOffice opens the tracked changes")
+        end if
+        call o%review(.false., 0, 0, st)
+        p = o%blocks(o%body(2))%index
+        call check(st%ok() .and. size(o%body) == size(back%body) - 1 .and. doc_para_text(o, p) == "a b  c1" .and. &
+            all(o%runs(1:o%n_runs)%change == CHANGE_NONE), "every change rejected: the text as before")
+        call o%insert(doc_place_at(o, p, 2), "x", st, author="Tester")
+        call o%delete(doc_place_at(o, p, 4), doc_place_at(o, p, 5), st, author="Tester")
+        call o%review(.true., p, p, st)
+        p = o%blocks(o%body(2))%index
+        call check(st%ok() .and. doc_para_text(o, p) == "a xb c1" .and. all(o%runs(1:o%n_runs)%change == &
+            CHANGE_NONE), "the paragraph's changes accepted")
+    end subroutine check_tracked
 
     subroutine check_structure_editing(original)
         !! Lists made and undone, a table with rows added and removed, a
