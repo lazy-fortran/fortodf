@@ -96,6 +96,10 @@ module fortodf_text
         character(len=64), allocatable :: region_ids(:), region_authors(:)
         integer, allocatable :: region_kinds(:), region_nodes(:)
         integer :: change_now = CHANGE_NONE
+        ! the paragraph breaks of deletions in the paragraph being read: the
+        ! run each starts with and the region's paragraph after the break
+        integer, allocatable :: breaks(:, :)
+        integer :: n_breaks = 0
         ! the comment whose range is being read, and the names of the
         ! comments' ranges by comment
         integer :: comment_now = 0
@@ -802,7 +806,11 @@ contains
         v = attr(d, k, c, "fo:text-transform")
         if (len(v) > 0) rp%caps = merge(1, 0, v == "uppercase")
         v = attr(d, k, c, "fo:letter-spacing")
-        if (len(v) > 0 .and. v /= "normal") rp%spacing = odf_twips(v)
+        if (v == "normal") then
+            rp%spacing = 0
+        else if (len(v) > 0) then
+            rp%spacing = odf_twips(v)
+        end if
         v = attr(d, k, c, "style:text-scale")
         if (len(v) > 0) rp%scale = nint(odf_percent(v))
         v = attr(d, k, c, "text:display")
@@ -1234,6 +1242,32 @@ contains
         end if
     end subroutine continuous
 
+    subroutine section_margins(d, k, c)
+        !! Text:section c's indents from its page's side margins, or the page
+        !! margins fortdoc writes for Word's sections that go on on a page.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: k, c
+        integer :: j, e, n, m(4), ios
+        character(len=:), allocatable :: v
+        n = size(d%sections)
+        j = style_of(d, "section", attr(d, k, c, "text:style-name"))
+        if (j > 0) then
+            e = find(d, d%styles(j)%doc, d%styles(j)%node, N_STYLE, "section-properties")
+            if (e > 0) then
+                d%sections(n)%left = d%sections(n)%left + odf_twips(attr(d, d%styles(j)%doc, e, "fo:margin-left"))
+                d%sections(n)%right = d%sections(n)%right + odf_twips(attr(d, d%styles(j)%doc, e, "fo:margin-right"))
+            end if
+        end if
+        v = attr(d, k, c, "fortdoc:page-margins")
+        if (len(v) == 0) return
+        read (v, *, iostat=ios) m
+        if (ios /= 0) return
+        d%sections(n)%top = m(1)
+        d%sections(n)%right = m(2)
+        d%sections(n)%bottom = m(3)
+        d%sections(n)%left = m(4)
+    end subroutine section_margins
+
     integer function section_columns(d, k, c) result(n)
         !! The columns of text:section c's style (1 without).
         type(odt_t), intent(in) :: d
@@ -1285,7 +1319,7 @@ contains
         type(odt_t), intent(inout) :: d
         integer, intent(in) :: k, node, depth
         integer, allocatable, intent(inout) :: list(:)
-        integer :: c
+        integer :: c, n
         logical :: top
         if (.not. allocated(list)) allocate (list(0))
         c = d%xml(k)%nodes(node)%first
@@ -1295,7 +1329,10 @@ contains
                 top = k == 1 .and. depth == 0 .and. d%in_body .and. .not. d%in_section
                 if (top) call section_turn(d, k, c)
                 if (top .and. is(d, k, c, N_TEXT, "section")) then
+                    n = size(d%sections)
                     call continuous(d, section_columns(d, k, c))
+                    ! margins only of a section of its own
+                    if (size(d%sections) > n) call section_margins(d, k, c)
                     d%in_section = .true.
                     call blocks_of(d, k, c, list, depth)
                     d%in_section = .false.
@@ -1379,7 +1416,7 @@ contains
         integer, allocatable, intent(inout) :: list(:)
         character(*), intent(in) :: lstyle
         logical, intent(in) :: labelled
-        integer :: j, p, outline, c, first_pending
+        integer :: j, p, outline, c, first_pending, first_break
         logical :: own_left, own_first
         type(pprops_t) :: pp
         type(rprops_t) :: rp
@@ -1431,13 +1468,78 @@ contains
             d%paras(p)%pp%ind_left
         space = .false.
         first_pending = d%n_pending + 1
+        first_break = d%n_breaks + 1
         call runs_of(d, k, node, rp, "", space)
         d%paras(p)%n_runs = d%n_runs - d%paras(p)%first_run + 1
         ! an insertion that goes on past the paragraph's end inserted its mark
         if (d%change_now == CHANGE_INSERT) d%paras(p)%mark_change = CHANGE_INSERT
         call doc_add_block(d, BLOCK_PARA, p, list)
+        ! deleted paragraph marks: paragraphs that join the next once the
+        ! deletion is accepted
+        do j = first_break, d%n_breaks
+            call split_off(d, p, d%breaks(1, j), d%breaks(2, j), list)
+        end do
+        d%n_breaks = first_break - 1
         call read_pending(d, first_pending)
     end subroutine paragraph
+
+    subroutine add_break(d, r, node)
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: r, node
+        integer, allocatable :: grown(:, :)
+        if (.not. allocated(d%breaks)) allocate (d%breaks(2, 4))
+        if (d%n_breaks == size(d%breaks, 2)) then
+            allocate (grown(2, 2 * d%n_breaks))
+            grown(:, 1:d%n_breaks) = d%breaks(:, 1:d%n_breaks)
+            call move_alloc(grown, d%breaks)
+        end if
+        d%n_breaks = d%n_breaks + 1
+        d%breaks(:, d%n_breaks) = [r, node]
+    end subroutine add_break
+
+    subroutine split_off(d, p, r, node, list)
+        !! The runs from r on of the last paragraph split off p as a new one
+        !! in the style of the deleted paragraph `node` of content.xml, the
+        !! mark before deleted.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: p, r, node
+        integer, allocatable, intent(inout) :: list(:)
+        integer :: last, q, j
+        type(para_t) :: x
+        last = p
+        do j = 1, size(list)
+            if (d%blocks(list(j))%kind == BLOCK_PARA) last = d%blocks(list(j))%index
+        end do
+        if (r < d%paras(last)%first_run .or. r > d%paras(last)%first_run + d%paras(last)%n_runs) return
+        if (node < 0) then
+            d%paras(last)%mark_change = CHANGE_DELETE
+            d%paras(last)%joins_next = .true.
+            return
+        end if
+        ! a copy, as adding a paragraph may move them
+        x = d%paras(last)
+        q = doc_add_para(d, x%pp, x%mark)
+        d%paras(q) = x
+        d%paras(q)%node = node
+        d%paras(q)%label = ""
+        d%paras(q)%mark_change = d%paras(last)%mark_change
+        j = style_of(d, "paragraph", attr(d, 1, node, "text:style-name"))
+        if (j > 0) then
+            call resolve(d, j)
+            d%paras(q)%pp = merge_p(d%default_pp, d%styles(j)%pp)
+            d%paras(q)%pp%style = d%styles(j)%name
+            d%paras(q)%mark = merge_r(d%default_rp, d%styles(j)%rp)
+        end if
+        d%paras(q)%first_run = r
+        d%paras(q)%n_runs = d%paras(last)%first_run + d%paras(last)%n_runs - r
+        d%paras(last)%n_runs = r - d%paras(last)%first_run
+        d%paras(last)%mark_change = CHANGE_DELETE
+        d%paras(last)%joins_next = .true.
+        ! one element holds both, which edits of one would rewrite
+        d%paras(last)%node = 0
+        d%paras(q)%node = 0
+        call doc_add_block(d, BLOCK_PARA, q, list)
+    end subroutine split_off
 
     subroutine list_level(d, p, lstyle, level, labelled, own_left, own_first)
         !! Paragraph p in list style `lstyle` at `level`: the level's indents,
@@ -1595,7 +1697,7 @@ contains
         type(rprops_t), intent(in) :: rp
         character(*), intent(in) :: link
         logical, intent(inout) :: space
-        integer :: c, j, r, n, note, n0, g, saved_change
+        integer :: c, j, r, n, note, n0, n1, g, saved_change
         type(rprops_t) :: srp
         character(len=:), allocatable :: s
         character(len=64) :: saved_author
@@ -1632,13 +1734,11 @@ contains
                     d%runs(r)%link = link
                     space = .true.
                 case ("page-number")
-                    call text_run(d, xml_content(d%xml(k), c), rp, link, k, c)
+                    call text_run(d, plain(d, k, c, space, .false.), rp, link, k, c)
                     d%runs(d%n_runs)%field = "page"
-                    space = .false.
                 case ("page-count")
-                    call text_run(d, xml_content(d%xml(k), c), rp, link, k, c)
+                    call text_run(d, plain(d, k, c, space, .false.), rp, link, k, c)
                     d%runs(d%n_runs)%field = "numpages"
-                    space = .false.
                 case ("note")
                     note = note_of(d, k, c)
                     srp = rp
@@ -1647,7 +1747,12 @@ contains
                     d%runs(d%n_runs)%note = note
                     space = .false.
                 case ("frame")
+                    n1 = d%n_runs
                     call frame(d, k, c, rp)
+                    ! a picture or equation in a link
+                    do j = n1 + 1, d%n_runs
+                        if (d%runs(j)%kind == RUN_MATH .or. d%runs(j)%kind == RUN_IMAGE) d%runs(j)%link = link
+                    end do
                 case ("change-start", "change-end")
                     ! an insertion runs from its start to its end mark
                     g = 0
@@ -1673,9 +1778,21 @@ contains
                             d%change_now = CHANGE_DELETE
                             d%author_now = d%region_authors(g)
                             j = d%xml(1)%nodes(d%region_nodes(g))%first
+                            n1 = 0
                             do while (j > 0)
-                                if (is(d, 1, j, N_TEXT, "p") .or. is(d, 1, j, N_TEXT, "h")) &
+                                if (is(d, 1, j, N_TEXT, "p") .or. is(d, 1, j, N_TEXT, "h")) then
+                                    ! each paragraph after the first follows a
+                                    ! deleted paragraph mark
+                                    n1 = n1 + 1
+                                    ! a mark deleted alone, as fortdoc writes
+                                    ! one that joins no paragraph in the file
+                                    if (n1 > 1 .and. attr(d, 1, d%region_nodes(g), "fortdoc:joins-next") == "true") then
+                                        call add_break(d, d%n_runs + 1, -1)
+                                    else if (n1 > 1) then
+                                        call add_break(d, d%n_runs + 1, j)
+                                    end if
                                     call runs_of(d, 1, j, rp, link, space)
+                                end if
                                 j = d%xml(1)%nodes(j)%next
                             end do
                             d%change_now = saved_change
@@ -1856,13 +1973,16 @@ contains
         !! The notes and text boxes pended since `first`: their blocks.
         type(odt_t), intent(inout) :: d
         integer, intent(in) :: first
-        integer :: j, kind, idx, k, c, body, first_para, last, j2, saved
+        integer :: j, kind, idx, k, c, body, first_para, last, j2, saved, saved_change
         type(rprops_t) :: crp
         character(len=:), allocatable :: lead, gap
         integer, allocatable :: blocks(:)
         last = d%n_pending
+        ! notes and comments are in no range or change of the text around
         saved = d%comment_now
         d%comment_now = 0
+        saved_change = d%change_now
+        d%change_now = CHANGE_NONE
         do j = first, last
             kind = d%pending(1, j)
             idx = d%pending(2, j)
@@ -1883,8 +2003,12 @@ contains
                 crp%valign = VALIGN_SUPER
                 j2 = style_of(d, "text", trim(d%mark_style(merge(2, 1, d%notes(idx)%endnote))))
                 if (j2 > 0) call span_props(d, j2, crp)
+                ! this note's own number style, as fortdoc writes it
+                j2 = style_of(d, "text", attr(d, k, c, "fortdoc:citation-style"))
+                if (j2 > 0) call span_props(d, j2, crp)
                 lead = doc_para_text(d, first_para)
                 gap = " "
+                if (attr(d, k, c, "fortdoc:citation-space") == "false") gap = ""
                 if (len(lead) > 0) then
                     if (lead(1:1) == " " .or. lead(1:1) == achar(9)) gap = ""
                 end if
@@ -1903,6 +2027,7 @@ contains
             end if
         end do
         d%comment_now = saved
+        d%change_now = saved_change
         d%n_pending = first - 1
     end subroutine read_pending
 
@@ -1923,6 +2048,11 @@ contains
         d%paras(p)%n_runs = d%paras(p)%n_runs + 1
         do j = p + 1, d%n_paras
             d%paras(j)%first_run = d%paras(j)%first_run + 1
+        end do
+        ! and the comments' places
+        do j = 1, d%n_comments
+            if (d%comments(j)%run >= d%paras(p)%first_run) d%comments(j)%run = d%comments(j)%run + 1
+            if (d%comments(j)%last >= d%paras(p)%first_run) d%comments(j)%last = d%comments(j)%last + 1
         end do
     end subroutine insert_run
 
