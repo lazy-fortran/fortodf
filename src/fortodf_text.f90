@@ -86,6 +86,13 @@ module fortodf_text
         logical :: edited(2) = .false.
         ! parts edits added, saved with the package and listed in its manifest
         type(added_t), allocatable :: added(:)
+        ! tracked changes: each changed region's id, kind (CHANGE_INSERT,
+        ! CHANGE_DELETE, 0 for other changes), author and element; while
+        ! reading, the change and author of the text being read
+        character(len=64), allocatable :: region_ids(:), region_authors(:)
+        integer, allocatable :: region_kinds(:), region_nodes(:)
+        integer :: change_now = CHANGE_NONE
+        character(len=64) :: author_now = ""
     contains
         procedure :: image => odt_image
         ! the format-independent edits (fortdoc_edit), in fortodf_editable
@@ -277,6 +284,7 @@ contains
             st = status_fail(STD_ERR_FORMAT, "no office:text or office:spreadsheet in content.xml")
             return
         end if
+        call regions_of(d, find(d, 1, office_text, N_TEXT, "tracked-changes"))
         call blocks_of(d, 1, office_text, d%body, 0)
         d%sections(size(d%sections))%last_block = size(d%body)
     end subroutine odt_load
@@ -309,6 +317,65 @@ contains
     subroutine clear(d)
         type(odt_t), intent(out) :: d
     end subroutine clear
+
+    subroutine regions_of(d, tc)
+        !! The changed regions of text:tracked-changes tc: insertions and
+        !! deletions with their authors.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: tc
+        integer :: c, e, n, info, who
+        n = 0
+        allocate (d%region_ids(0), d%region_authors(0), d%region_kinds(0), d%region_nodes(0))
+        if (tc == 0) return
+        c = d%xml(1)%nodes(tc)%first
+        do while (c > 0)
+            if (is(d, 1, c, N_TEXT, "changed-region")) then
+                e = d%xml(1)%nodes(c)%first
+                do while (e > 0)
+                    if (d%xml(1)%nodes(e)%kind == XML_ELEMENT) exit
+                    e = d%xml(1)%nodes(e)%next
+                end do
+                if (e > 0) then
+                    info = find(d, 1, e, N_OFFICE, "change-info")
+                    who = 0
+                    if (info > 0) who = first_named(d, info, "creator")
+                    d%region_ids = [character(len=64) :: d%region_ids, attr(d, 1, c, "text:id")]
+                    if (len(attr(d, 1, c, "text:id")) == 0) d%region_ids(size(d%region_ids)) = attr(d, 1, c, "xml:id")
+                    d%region_authors = [character(len=64) :: d%region_authors, xml_content(d%xml(1), who)]
+                    select case (xml_local(d%xml(1), e))
+                    case ("insertion"); d%region_kinds = [d%region_kinds, CHANGE_INSERT]
+                    case ("deletion"); d%region_kinds = [d%region_kinds, CHANGE_DELETE]
+                    case default; d%region_kinds = [d%region_kinds, CHANGE_NONE]
+                    end select
+                    d%region_nodes = [d%region_nodes, e]
+                end if
+            end if
+            c = d%xml(1)%nodes(c)%next
+        end do
+    contains
+        integer function first_named(d, e, local) result(c)
+            type(odt_t), intent(in) :: d
+            integer, intent(in) :: e
+            character(*), intent(in) :: local
+            c = d%xml(1)%nodes(e)%first
+            do while (c > 0)
+                if (d%xml(1)%nodes(c)%kind == XML_ELEMENT) then
+                    if (xml_local(d%xml(1), c) == local) return
+                end if
+                c = d%xml(1)%nodes(c)%next
+            end do
+        end function first_named
+    end subroutine regions_of
+
+    integer function region(d, id) result(j)
+        !! The changed region of an id, 0 if none.
+        type(odt_t), intent(in) :: d
+        character(*), intent(in) :: id
+        do j = 1, size(d%region_ids)
+            if (trim(d%region_ids(j)) == id) return
+        end do
+        j = 0
+    end function region
 
     subroutine settings(d)
         !! LibreOffice's layout switches of settings.xml: paragraph spacing
@@ -1187,6 +1254,8 @@ contains
         first_pending = d%n_pending + 1
         call runs_of(d, k, node, rp, "", space)
         d%paras(p)%n_runs = d%n_runs - d%paras(p)%first_run + 1
+        ! an insertion that goes on past the paragraph's end inserted its mark
+        if (d%change_now == CHANGE_INSERT) d%paras(p)%mark_change = CHANGE_INSERT
         call doc_add_block(d, BLOCK_PARA, p, list)
         call read_pending(d, first_pending)
     end subroutine paragraph
@@ -1346,11 +1415,13 @@ contains
         type(rprops_t), intent(in) :: rp
         character(*), intent(in) :: link
         logical, intent(inout) :: space
-        integer :: c, j, r, n, note
+        integer :: c, j, r, n, note, n0, g, saved_change
         type(rprops_t) :: srp
         character(len=:), allocatable :: s
+        character(len=64) :: saved_author
         c = d%xml(k)%nodes(node)%first
         do while (c > 0)
+            n0 = d%n_runs
             select case (d%xml(k)%nodes(c)%kind)
             case (XML_TEXT, XML_CDATA)
                 s = collapse(xml_content(d%xml(k), c), space)
@@ -1395,16 +1466,57 @@ contains
                     space = .false.
                 case ("frame")
                     call frame(d, k, c, rp)
+                case ("change-start", "change-end")
+                    ! an insertion runs from its start to its end mark
+                    g = 0
+                    if (allocated(d%region_ids)) g = region(d, attr(d, k, c, "text:change-id"))
+                    if (g > 0) then
+                        if (d%region_kinds(g) == CHANGE_INSERT) then
+                            if (xml_local(d%xml(k), c) == "change-start") then
+                                d%change_now = CHANGE_INSERT
+                                d%author_now = d%region_authors(g)
+                            else
+                                d%change_now = CHANGE_NONE
+                            end if
+                        end if
+                    end if
+                case ("change")
+                    ! deleted text, kept in its changed region
+                    g = 0
+                    if (allocated(d%region_ids)) g = region(d, attr(d, k, c, "text:change-id"))
+                    if (g > 0) then
+                        if (d%region_kinds(g) == CHANGE_DELETE) then
+                            saved_change = d%change_now
+                            saved_author = d%author_now
+                            d%change_now = CHANGE_DELETE
+                            d%author_now = d%region_authors(g)
+                            j = d%xml(1)%nodes(d%region_nodes(g))%first
+                            do while (j > 0)
+                                if (is(d, 1, j, N_TEXT, "p") .or. is(d, 1, j, N_TEXT, "h")) &
+                                    call runs_of(d, 1, j, rp, link, space)
+                                j = d%xml(1)%nodes(j)%next
+                            end do
+                            d%change_now = saved_change
+                            d%author_now = saved_author
+                        end if
+                    end if
                 case ("bookmark", "bookmark-start", "bookmark-end", "soft-page-break", "annotation", &
                     "annotation-end", "reference-mark", "reference-mark-start", "reference-mark-end", &
-                    "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark", &
-                    "sequence-decls", "tracked-changes")
+                    "toc-mark", "alphabetical-index-mark", "sequence-decls", "tracked-changes")
                     continue
                 case default
                     ! fields and other inline elements show their content
                     call runs_of(d, k, c, rp, link, space)
                 end select
             end select
+            ! the runs made here in the change being read
+            if (d%change_now /= CHANGE_NONE) then
+                do j = n0 + 1, d%n_runs
+                    if (d%runs(j)%change /= CHANGE_NONE) cycle
+                    d%runs(j)%change = d%change_now
+                    d%runs(j)%author = d%author_now
+                end do
+            end if
             c = d%xml(k)%nodes(c)%next
         end do
     end subroutine runs_of
