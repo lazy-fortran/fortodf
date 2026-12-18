@@ -427,6 +427,8 @@ contains
         call check_labels_written()
         call check_breaks_and_math_written()
         call check_formatting_written()
+        call check_changes_written()
+        call check_more_written()
         call check_sections_written()
     end subroutine check_writing
 
@@ -867,6 +869,128 @@ contains
             k = k + j + len(what) - 1
         end do
     end function count_of
+
+    subroutine check_changes_written()
+        !! Tracked insertions and deletions of text and of paragraph marks:
+        !! one that joins two paragraphs, one before a list item, an
+        !! inserted mark, written and read back the same.
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        integer :: p, r
+        allocate (m%body(0), m%sections(1))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        p = body_para(m, "kept ")
+        r = doc_add_run(m, RUN_TEXT, "new", rprops_t())
+        m%runs(r)%change = CHANGE_INSERT
+        m%runs(r)%author = "A"
+        r = doc_add_run(m, RUN_TEXT, " gone", rprops_t())
+        m%runs(r)%change = CHANGE_DELETE
+        m%runs(r)%author = "B"
+        m%paras(p)%n_runs = 3
+        m%paras(p)%mark_change = CHANGE_DELETE
+        m%paras(p)%joins_next = .true.
+        p = body_para(m, "joined")
+        m%paras(p)%pp%align = ALIGN_CENTER
+        m%paras(p)%mark_change = CHANGE_DELETE
+        m%paras(p)%joins_next = .true.
+        p = body_para(m, "item")
+        m%paras(p)%label = "1."
+        m%paras(p)%list = 1
+        m%paras(p)%mark_change = CHANGE_INSERT
+        p = body_para(m, "after")
+        call odt_write(m, "build/test_fortodf_edit/changes.odt", st)
+        call odt_open_file("build/test_fortodf_edit/changes.odt", back, st)
+        call check(st%ok() .and. doc_diff(m, back) == "", "tracked changes written read back the same: " // &
+            doc_diff(m, back))
+    end subroutine check_changes_written
+
+    subroutine check_more_written()
+        !! Runs that leave spacing and language to their paragraph, a note
+        !! without a space after its number and one whose number differs, a
+        !! page number after a space, a link on an equation, a section that
+        !! goes on on the page with its own margins, and a comment after a
+        !! note, written and read back the same.
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        integer :: p, r, n, h, head
+        integer, allocatable :: blocks(:)
+        allocate (m%body(0), m%sections(2))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        p = body_para(m, "plain")
+        m%paras(p)%mark%spacing = -20
+        m%paras(p)%mark%lang = "de-AT"
+        ! two notes, the first without a space after its number, the second's
+        ! number larger
+        do h = 1, 2
+            n = doc_add_note(m, .false.)
+            r = doc_add_run(m, RUN_TEXT, achar(48 + h), rprops_t(valign=VALIGN_SUPER))
+            m%runs(r)%note = n
+            m%paras(p)%n_runs = m%paras(p)%n_runs + 1
+        end do
+        ! an equation in a link
+        call latex_math_parse("x^2", m%math, head)
+        r = doc_add_run(m, RUN_MATH, "x2", rprops_t())
+        m%runs(r)%math = head
+        m%runs(r)%link = "https://example.org/"
+        m%paras(p)%n_runs = m%paras(p)%n_runs + 1
+        do h = 1, 2
+            allocate (blocks(0))
+            n = doc_add_para(m, pprops_t(), rprops_t())
+            r = doc_add_run(m, RUN_TEXT, achar(48 + h), rprops_t(valign=VALIGN_SUPER, size=merge(20, 28, h == 1)))
+            r = doc_add_run(m, RUN_TEXT, trim(merge("Note ", " note", h == 1)), rprops_t(size=20))
+            m%paras(n)%n_runs = 2
+            call doc_add_block(m, BLOCK_PARA, n, blocks)
+            m%notes(h)%blocks = blocks
+            deallocate (blocks)
+        end do
+        ! a comment over the next paragraph, past the notes' runs
+        p = body_para(m, "noted")
+        allocate (m%comments(1))
+        m%n_comments = 1
+        m%comments(1) = comment_t(id=1, author="C", run=m%paras(p)%first_run, last=m%paras(p)%first_run)
+        allocate (m%comments(1)%blocks(0))
+        n = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "why", rprops_t())
+        m%paras(n)%n_runs = 1
+        call doc_add_block(m, BLOCK_PARA, n, m%comments(1)%blocks)
+        m%sections(1)%last_block = size(m%body)
+        m%sections(1)%top = 1440
+        m%sections(1)%right = 1440
+        ! the second section goes on on the page, with other margins
+        m%sections(2) = m%sections(1)
+        m%sections(2)%start = "continuous"
+        m%sections(2)%top = 2880
+        m%sections(2)%right = 2880
+        p = body_para(m, "narrow")
+        ! a page number after a space in the footer
+        allocate (blocks(0))
+        n = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, " 2", rprops_t())
+        m%runs(r)%field = "page"
+        m%paras(n)%n_runs = 1
+        call doc_add_block(m, BLOCK_PARA, n, blocks)
+        m%sections(1)%footer_blocks = blocks
+        m%sections(2)%footer_blocks = blocks
+        call odt_write(m, "build/test_fortodf_edit/more.odt", st)
+        call odt_open_file("build/test_fortodf_edit/more.odt", back, st)
+        call check(st%ok() .and. doc_diff(m, back) == "", "more formatting written reads back the same: " // &
+            doc_diff(m, back))
+    end subroutine check_more_written
+
+    integer function body_para(m, text) result(p)
+        !! A body paragraph of one run.
+        type(document_t), intent(inout) :: m
+        character(*), intent(in) :: text
+        integer :: r
+        p = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, text, rprops_t())
+        m%paras(p)%n_runs = 1
+        call doc_add_block(m, BLOCK_PARA, p, m%body)
+    end function body_para
 
     subroutine check(ok, what)
         logical, intent(in) :: ok

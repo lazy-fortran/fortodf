@@ -29,7 +29,8 @@ module fortodf_write
         'xmlns:xlink="http://www.w3.org/1999/xlink" ' // &
         'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' // &
         'xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" ' // &
-        'xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.3"'
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:fortdoc="urn:lazy-fortran:fortdoc" ' // &
+        'office:version="1.3"'
 
     type :: styles_t
         !! Automatic styles by their XML, each written once under its name;
@@ -55,6 +56,12 @@ module fortodf_write
         ! comments being written inside the text
         integer, allocatable :: c_first(:), c_last(:)
         integer :: nested = 0
+        ! the changed regions of the body's tracked changes, whether the
+        ! body is being written (headers hold none), and the insertion of a
+        ! paragraph mark that the next paragraph ends
+        type(builder_t) :: changes
+        integer :: n_changes = 0, mark_insert = 0
+        logical :: tracking = .false., in_deletion = .false.
         ! the master page the next body paragraph or table starts
         character(len=:), allocatable :: master
     end type writer_t
@@ -78,11 +85,14 @@ contains
         call new_styles(w%auto, "")
         ! ODF wants the mimetype first and stored
         call zip_add(w%zip, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.text"), 0)
+        w%tracking = .true.
         if (allocated(d%body)) call body_sections(d, w, body)
+        if (w%mark_insert > 0) call body%add('<text:change-end text:change-id="ct' // itoa(w%mark_insert) // '"/>')
+        w%tracking = .false.
         call master_page(d, w, master, master_styles)
         call zip_add(w%zip, "content.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
             '<office:document-content ' // NS // '><office:automatic-styles>' // w%auto%xml // &
-            '</office:automatic-styles><office:body><office:text>' // body%str() // &
+            '</office:automatic-styles><office:body><office:text>' // tracked_changes(w) // body%str() // &
             '</office:text></office:body></office:document-content>'))
         call zip_add(w%zip, "styles.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
             '<office:document-styles ' // NS // '><office:styles>' // defaults(d) // '</office:styles>' // &
@@ -112,6 +122,7 @@ contains
         integer, intent(in) :: list(:)
         type(builder_t), intent(inout) :: b
         integer :: k
+        integer, allocatable :: js(:)
         ! a page break that ends a paragraph: ODF breaks before the next one
         integer :: brk
         brk = BREAK_NONE
@@ -125,12 +136,35 @@ contains
                 else if (labelled(d, blk%index)) then
                     call nested_list(d, w, list, k, b, brk)
                 else
-                    call paragraph(d, w, blk%index, b, brk)
-                    k = k + 1
+                    ! the paragraphs that a deleted mark joins it with
+                    js = joined(d, w, list, k)
+                    call paragraph(d, w, blk%index, b, brk, js)
+                    k = k + 1 + size(js)
                 end if
             end associate
         end do
     end subroutine blocks
+
+    function joined(d, w, list, k) result(js)
+        !! The paragraphs after block k of list that deleted marks join to
+        !! paragraph block k, as OpenDocument keeps them: in one paragraph.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(in) :: w
+        integer, intent(in) :: list(:), k
+        integer, allocatable :: js(:)
+        integer :: j, p
+        allocate (js(0))
+        if (.not. w%tracking .or. w%in_deletion) return
+        p = d%blocks(list(k))%index
+        j = k
+        do while (d%paras(p)%mark_change == CHANGE_DELETE .and. j < size(list))
+            if (d%blocks(list(j + 1))%kind /= BLOCK_PARA) exit
+            p = d%blocks(list(j + 1))%index
+            if (labelled(d, p)) exit
+            js = [js, p]
+            j = j + 1
+        end do
+    end function joined
 
     recursive subroutine nested_list(d, w, list, k, b, brk)
         !! The paragraphs of one list from block k on, nested by their
@@ -217,7 +251,7 @@ contains
         if (allocated(d%paras(p)%label)) labelled = len(d%paras(p)%label) > 0
     end function labelled
 
-    recursive subroutine paragraph(d, w, p, b, brk)
+    recursive subroutine paragraph(d, w, p, b, brk, join)
         !! Paragraph p, split at its page and column breaks into paragraphs
         !! that break before them (OpenDocument breaks only before a
         !! paragraph). `brk` is the break before p, and on return the break
@@ -227,6 +261,8 @@ contains
         integer, intent(in) :: p
         type(builder_t), intent(inout) :: b
         integer, intent(inout) :: brk
+        ! the paragraphs that deleted marks join to p
+        integer, intent(in), optional :: join(:)
         integer :: j, lo, first, last
         first = d%paras(p)%first_run
         last = first + d%paras(p)%n_runs - 1
@@ -242,20 +278,21 @@ contains
             lo = j + 1
         end do
         if (has_text(d, lo, last) .or. lo == first) then
-            call piece(d, w, p, lo, last, b, brk)
+            call piece(d, w, p, lo, last, b, brk, join)
             brk = BREAK_NONE
         end if
     end subroutine paragraph
 
-    recursive subroutine piece(d, w, p, lo, hi, b, brk)
+    recursive subroutine piece(d, w, p, lo, hi, b, brk, join)
         !! Runs lo..hi of paragraph p as a paragraph with break `brk` before.
         class(document_t), intent(in) :: d
         type(writer_t), intent(inout) :: w
         integer, intent(in) :: p, lo, hi, brk
         type(builder_t), intent(inout) :: b
-        character(len=:), allocatable :: style, tag
+        integer, intent(in), optional :: join(:)
+        character(len=:), allocatable :: style, tag, last, next
         type(pprops_t) :: pp
-        integer :: j
+        integer :: j, k, q, id
         pp = d%paras(p)%pp
         select case (max(brk, own_break(pp)))
         case (BREAK_PAGE)
@@ -265,20 +302,55 @@ contains
             pp%column_break_before = 1
             pp%page_break_before = UNSET
         end select
-        style = auto_style(w, "paragraph", "P", '<style:paragraph-properties' // para_props(pp) // &
-            '>' // tab_stops(pp) // '</style:paragraph-properties><style:text-properties' // &
-            text_props(d%paras(p)%mark) // '/>', master_attr(w))
+        style = para_style(d, w, p, pp, master_attr(w))
         tag = "text:p"
         if (d%paras(p)%level >= 0 .and. d%paras(p)%level < 10 .and. .not. labelled(d, p)) tag = "text:h"
         call b%add("<" // tag // ' text:style-name="' // style // '"')
         if (tag == "text:h") call b%add(' text:outline-level="' // itoa(d%paras(p)%level + 1) // '"')
         call b%add(">")
+        ! the end of an inserted paragraph mark before
+        if (w%mark_insert > 0 .and. lo == d%paras(p)%first_run) then
+            call b%add('<text:change-end text:change-id="ct' // itoa(w%mark_insert) // '"/>')
+            w%mark_insert = 0
+        end if
         do j = lo, hi
             if (w%nested == 0) call comment_starts(d, w, p, j, b)
             call run(d, w, j, b)
             if (w%nested == 0) call comment_ends(d, w, j, b)
         end do
         if (w%nested == 0 .and. hi >= d%paras(p)%first_run + d%paras(p)%n_runs - 1) call comment_tail(d, w, p, b)
+        ! paragraphs joined by deleted marks, each break a deletion
+        q = p
+        if (present(join)) then
+            next = style
+            do k = 1, size(join)
+                q = join(k)
+                last = next
+                next = para_style(d, w, q, d%paras(q)%pp, "")
+                id = new_region(w, CHANGE_DELETE, mark_author(d, merge(p, join(max(1, k - 1)), k == 1)), &
+                    '<text:p text:style-name="' // last // '"/><text:p text:style-name="' // next // '"/>')
+                call b%add('<text:change text:change-id="ct' // itoa(id) // '"/>')
+                do j = d%paras(q)%first_run, d%paras(q)%first_run + d%paras(q)%n_runs - 1
+                    if (w%nested == 0) call comment_starts(d, w, q, j, b)
+                    call run(d, w, j, b)
+                    if (w%nested == 0) call comment_ends(d, w, j, b)
+                end do
+                if (w%nested == 0) call comment_tail(d, w, q, b)
+            end do
+            if (size(join) > 0) q = join(size(join))
+        end if
+        ! a deleted mark that joins no paragraph here: its deletion alone
+        if (w%tracking .and. .not. w%in_deletion .and. d%paras(q)%mark_change == CHANGE_DELETE .and. &
+            hi >= d%paras(p)%first_run + d%paras(p)%n_runs - 1) then
+            id = new_region(w, CHANGE_DELETE, mark_author(d, q), '<text:p/><text:p/>', ' fortdoc:joins-next="true"')
+            call b%add('<text:change text:change-id="ct' // itoa(id) // '"/>')
+        end if
+        ! an inserted paragraph mark: an insertion from here into the next
+        if (w%tracking .and. .not. w%in_deletion .and. d%paras(p)%mark_change == CHANGE_INSERT .and. &
+            hi >= d%paras(p)%first_run + d%paras(p)%n_runs - 1 .and. w%mark_insert == 0) then
+            w%mark_insert = new_region(w, CHANGE_INSERT, mark_author(d, p), "")
+            call b%add('<text:change-start text:change-id="ct' // itoa(w%mark_insert) // '"/>')
+        end if
         call b%add("</" // tag // ">")
     end subroutine piece
 
@@ -371,15 +443,79 @@ contains
         if (pp%page_break_before /= UNSET .and. pp%page_break_before > 0) k = BREAK_PAGE
     end function own_break
 
+    function mark_author(d, p) result(s)
+        !! The author of paragraph p's last changed run.
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: p
+        character(len=:), allocatable :: s
+        integer :: j
+        s = ""
+        do j = d%paras(p)%first_run, d%paras(p)%first_run + d%paras(p)%n_runs - 1
+            if (d%runs(j)%change /= CHANGE_NONE) s = trim(d%runs(j)%author)
+        end do
+    end function mark_author
+
+    function tracked_changes(w) result(s)
+        type(writer_t), intent(in) :: w
+        character(len=:), allocatable :: s
+        s = ""
+        if (w%n_changes > 0) s = '<text:tracked-changes>' // w%changes%str() // '</text:tracked-changes>'
+    end function tracked_changes
+
+    integer function new_region(w, kind, author, content, attrs) result(id)
+        !! A changed region: an insertion, or a deletion of `content`.
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: kind
+        character(*), intent(in) :: author, content
+        character(*), intent(in), optional :: attrs
+        character(len=:), allocatable :: tag, more
+        w%n_changes = w%n_changes + 1
+        id = w%n_changes
+        tag = trim(merge("insertion", "deletion ", kind == CHANGE_INSERT))
+        more = ""
+        if (present(attrs)) more = attrs
+        call w%changes%add('<text:changed-region text:id="ct' // itoa(id) // '"><text:' // tag // more // &
+            '><office:change-info><dc:creator>' // xml_escape(trim(author)) // '</dc:creator><dc:date>' // &
+            '1970-01-01T00:00:00</dc:date></office:change-info>' // content // '</text:' // tag // &
+            '></text:changed-region>')
+    end function new_region
+
     recursive subroutine run(d, w, r, b)
+        !! Run r; a tracked deletion as its mark in the text and its text in
+        !! its changed region, an insertion between its start and end.
         class(document_t), intent(in) :: d
         type(writer_t), intent(inout) :: w
         integer, intent(in) :: r
         type(builder_t), intent(inout) :: b
-        character(len=:), allocatable :: style, inner
+        type(builder_t) :: gone
+        integer :: id
+        if (r == w%skip_run) return
+        if (d%runs(r)%change == CHANGE_NONE .or. w%in_deletion) then
+            call run_body(d, w, r, b)
+        else if (.not. w%tracking) then
+            if (d%runs(r)%change /= CHANGE_DELETE) call run_body(d, w, r, b)
+        else if (d%runs(r)%change == CHANGE_DELETE) then
+            w%in_deletion = .true.
+            call run_body(d, w, r, gone)
+            w%in_deletion = .false.
+            id = new_region(w, CHANGE_DELETE, d%runs(r)%author, '<text:p>' // gone%str() // '</text:p>')
+            call b%add('<text:change text:change-id="ct' // itoa(id) // '"/>')
+        else
+            id = new_region(w, CHANGE_INSERT, d%runs(r)%author, "")
+            call b%add('<text:change-start text:change-id="ct' // itoa(id) // '"/>')
+            call run_body(d, w, r, b)
+            call b%add('<text:change-end text:change-id="ct' // itoa(id) // '"/>')
+        end if
+    end subroutine run
+
+    recursive subroutine run_body(d, w, r, b)
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: r
+        type(builder_t), intent(inout) :: b
+        character(len=:), allocatable :: style, inner, gap
         type(builder_t) :: note
         associate (x => d%runs(r))
-            if (x%change == CHANGE_DELETE .or. r == w%skip_run) return
             inner = ""
             select case (x%kind)
             case (RUN_TEXT)
@@ -387,15 +523,26 @@ contains
                 if (x%field == "page") inner = "<text:page-number>" // inner // "</text:page-number>"
                 if (x%field == "numpages") inner = "<text:page-count>" // inner // "</text:page-count>"
                 if (x%note > 0 .and. x%note <= d%n_notes) then
+                    gap = ""
                     if (allocated(d%notes(x%note)%blocks)) then
                         w%skip_run = note_mark(d, x%note, inner)
+                        ! readers put a space after the number unless the text
+                        ! starts with one
+                        if (w%skip_run > 0) then
+                            if (.not. spaced(d, w%skip_run)) gap = ' fortdoc:citation-space="false"'
+                            ! the number's own formatting where notes differ in it,
+                            ! which OpenDocument's one style for all cannot hold
+                            gap = gap // ' fortdoc:citation-style="' // auto_style(w, "text", "T", &
+                                '<style:text-properties' // text_props(merge_r(d%default_rp, &
+                                d%runs(w%skip_run)%rp)) // '/>') // '"'
+                        end if
                         w%nested = w%nested + 1
                         call blocks(d, w, d%notes(x%note)%blocks, note)
                         w%nested = w%nested - 1
                         w%skip_run = 0
                     end if
                     inner = '<text:note text:note-class="' // trim(merge("endnote ", "footnote", &
-                        d%notes(x%note)%endnote)) // '"><text:note-citation>' // inner // &
+                        d%notes(x%note)%endnote)) // '"' // gap // '><text:note-citation>' // inner // &
                         '</text:note-citation><text:note-body>' // note%str() // '</text:note-body></text:note>'
                 end if
             case (RUN_TAB)
@@ -419,7 +566,20 @@ contains
             end if
             call b%add(inner)
         end associate
-    end subroutine run
+    end subroutine run_body
+
+    function para_style(d, w, p, pp, master) result(style)
+        !! The automatic style of paragraph p with properties pp.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: p
+        type(pprops_t), intent(in) :: pp
+        character(*), intent(in) :: master
+        character(len=:), allocatable :: style
+        style = auto_style(w, "paragraph", "P", '<style:paragraph-properties' // para_props(pp) // &
+            '>' // tab_stops(pp) // '</style:paragraph-properties><style:text-properties' // &
+            text_props(mark_props(d, p)) // '/>', master)
+    end function para_style
 
     function master_attr(w) result(a)
         !! The master page a body paragraph or table starts, once.
@@ -438,24 +598,37 @@ contains
         class(document_t), intent(in) :: d
         type(writer_t), intent(inout) :: w
         type(builder_t), intent(inout) :: b
-        integer :: k, lo, hi
+        integer :: k, lo, hi, pg
+        character(len=:), allocatable :: own
         if (n_sections(d) <= 1) then
             call blocks(d, w, d%body, b)
             return
         end if
         lo = 1
+        pg = 1
         do k = 1, n_sections(d)
             hi = min(size(d%body), d%sections(k)%last_block)
             if (k == n_sections(d)) hi = size(d%body)
             w%master = ""
             if (page_start(d, k)) then
                 if (k > 1) w%master = master_name(k)
+                pg = k
                 call blocks(d, w, d%body(lo:hi), b)
             else
-                call b%add('<text:section text:name="Section' // itoa(k) // '" text:style-name="' // &
-                    auto_style(w, "section", "Sect", '<style:section-properties><style:columns fo:column-count="' // &
-                    itoa(max(1, d%sections(k)%columns)) // '" fo:column-gap="' // pt(d%sections(k)%column_space) // &
-                    '"/></style:section-properties>') // '">')
+                ! its own side margins as indents from the page's; all four,
+                ! which Word uses on the pages that start in it, for readers
+                ! that know them
+                associate (x => d%sections(k), y => d%sections(pg))
+                    own = ""
+                    if (x%top /= y%top .or. x%bottom /= y%bottom .or. x%left /= y%left .or. x%right /= y%right) &
+                        own = ' fortdoc:page-margins="' // itoa(x%top) // " " // itoa(x%right) // " " // &
+                        itoa(x%bottom) // " " // itoa(x%left) // '"'
+                    call b%add('<text:section text:name="Section' // itoa(k) // '" text:style-name="' // &
+                        auto_style(w, "section", "Sect", '<style:section-properties fo:margin-left="' // &
+                        pt(x%left - y%left) // '" fo:margin-right="' // pt(x%right - y%right) // &
+                        '"><style:columns fo:column-count="' // itoa(max(1, x%columns)) // '" fo:column-gap="' // &
+                        pt(x%column_space) // '"/></style:section-properties>') // '"' // own // '>')
+                end associate
                 call blocks(d, w, d%body(lo:hi), b)
                 call b%add('</text:section>')
             end if
@@ -484,6 +657,31 @@ contains
         s = "Standard"
         if (k > 1) s = "Section" // itoa(k)
     end function master_name
+
+    logical function spaced(d, r)
+        !! Whether run r ends with a space or tab or one follows it in its
+        !! paragraph.
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: r
+        integer :: j, p
+        spaced = .false.
+        if (allocated(d%runs(r)%text)) then
+            j = len(d%runs(r)%text)
+            if (j > 0) spaced = d%runs(r)%text(j:j) == " " .or. d%runs(r)%text(j:j) == achar(9)
+            if (spaced) return
+        end if
+        p = para_of(d, r)
+        if (p == 0) return
+        do j = r + 1, d%paras(p)%first_run + d%paras(p)%n_runs - 1
+            if (d%runs(j)%change == CHANGE_DELETE) cycle
+            if (d%runs(j)%kind == RUN_TAB) spaced = .true.
+            if (d%runs(j)%kind /= RUN_TEXT) return
+            if (.not. allocated(d%runs(j)%text)) cycle
+            if (len(d%runs(j)%text) == 0) cycle
+            spaced = d%runs(j)%text(1:1) == " " .or. d%runs(j)%text(1:1) == achar(9)
+            return
+        end do
+    end function spaced
 
     integer function note_mark(d, n, cite) result(r)
         !! The run that begins note n with its citation `cite`, or 0.
@@ -676,6 +874,26 @@ contains
 
     ! --- properties ----------------------------------------------------------
 
+    type(rprops_t) function mark_props(d, p) result(m)
+        !! Paragraph p's mark for its style's text properties, without the
+        !! font, size and language that some run of it leaves unset: a run
+        !! cannot unset what its paragraph's style sets.
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: p
+        type(rprops_t) :: r
+        integer :: j
+        m = d%paras(p)%mark
+        do j = d%paras(p)%first_run, d%paras(p)%first_run + d%paras(p)%n_runs - 1
+            if (d%runs(j)%change == CHANGE_DELETE) cycle
+            r = merge_r(d%default_rp, d%runs(j)%rp)
+            if (len_trim(r%font) == 0) m%font = ""
+            if (len_trim(r%font_ea) == 0) m%font_ea = ""
+            if (len_trim(r%font_cs) == 0) m%font_cs = ""
+            if (len_trim(r%lang) == 0) m%lang = ""
+            if (r%size == UNSET) m%size = UNSET
+        end do
+    end function mark_props
+
     function text_props(r) result(a)
         !! Every run property the model resolves, so nothing is inherited.
         type(rprops_t), intent(in) :: r
@@ -714,8 +932,12 @@ contains
             xml_escape(trim(r%font_ea), attribute=.true.) // '"'
         if (len_trim(r%font_cs) > 0) a = a // ' style:font-family-complex="' // &
             xml_escape(trim(r%font_cs), attribute=.true.) // '"'
-        if (r%spacing /= UNSET .and. r%spacing /= 0) a = a // ' fo:letter-spacing="' // pt(r%spacing) // '"'
-        if (r%scale /= UNSET .and. r%scale > 0) a = a // ' style:text-scale="' // itoa(r%scale) // '%"'
+        if (r%spacing /= UNSET .and. r%spacing /= 0) then
+            a = a // ' fo:letter-spacing="' // pt(r%spacing) // '"'
+        else
+            a = a // ' fo:letter-spacing="normal"'
+        end if
+        a = a // ' style:text-scale="' // itoa(merge(r%scale, 100, r%scale /= UNSET .and. r%scale > 0)) // '%"'
         a = a // ' style:letter-kerning="' // trim(merge("true ", "false", r%kern /= UNSET .and. r%kern > 0)) // '"'
         if (len_trim(r%lang) > 0) then
             if (index(r%lang, "-") > 1) then
@@ -1047,17 +1269,21 @@ contains
     function mark_style(d, endnote) result(s)
         class(document_t), intent(in) :: d
         logical, intent(in) :: endnote
-        character(len=:), allocatable :: s
-        integer :: m
+        character(len=:), allocatable :: s, mark
+        integer :: m, k
         s = ""
         m = first_mark(d, endnote)
         if (m == 0) return
         ! what the mark has other than its paragraph's mark, which the
         ! reader starts from in each note
+        mark = text_props(merge_r(d%default_rp, d%runs(m)%rp))
+        s = other_attrs(mark, text_props(merge_r(d%default_rp, mark_props(d, para_of(d, m)))))
+        ! a country only with its language
+        k = index(mark, ' fo:language="')
+        if (index(s, " fo:country=") > 0 .and. index(s, " fo:language=") == 0 .and. k > 0) &
+            s = s // mark(k:k + 13 + index(mark(k + 14:), '"'))
         s = '<style:style style:name="' // trim(merge("Endnote_20_Mark ", "Footnote_20_Mark", endnote)) // &
-            '" style:family="text"><style:text-properties' // &
-            other_attrs(text_props(merge_r(d%default_rp, d%runs(m)%rp)), &
-            text_props(merge_r(d%default_rp, d%paras(para_of(d, m))%mark))) // '/></style:style>'
+            '" style:family="text"><style:text-properties' // s // '/></style:style>'
     end function mark_style
 
     integer function para_of(d, r) result(p)
