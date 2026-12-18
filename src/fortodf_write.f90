@@ -1,0 +1,718 @@
+module fortodf_write
+    !! A fortdoc document written as a new OpenDocument text, for Save as,
+    !! conversion from Word and new documents. The model holds resolved
+    !! properties, so every paragraph gets an automatic style with all of
+    !! its own and every run a span with all of its own: the file reads
+    !! back as the same model whatever styles the original used. Lengths
+    !! are written in points, which twips divide into exactly.
+    use iso_fortran_env, only: int8
+    use fortstd, only: status_t, status_fail, STD_ERR_IO, builder_t, write_file, str_to_bytes
+    use fortstd_xml, only: xml_escape
+    use fortzip, only: zip_writer_t, zip_add, zip_finish
+    use fortdoc
+    use fortodf_xmltext, only: encode
+    implicit none
+    private
+    public :: odt_write
+
+    character(*), parameter :: NS = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' // &
+        'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" ' // &
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" ' // &
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ' // &
+        'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" ' // &
+        'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" ' // &
+        'xmlns:xlink="http://www.w3.org/1999/xlink" ' // &
+        'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' // &
+        'xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" office:version="1.3"'
+
+    type :: styles_t
+        !! Automatic styles by their XML, each written once under its name;
+        !! the names of styles.xml's start with `tag`, so that they differ
+        !! from content.xml's.
+        character(len=:), allocatable :: xml, tag
+        type(str_list_t), allocatable :: keys(:)
+        integer :: n = 0
+    end type styles_t
+
+    type :: str_list_t
+        character(len=:), allocatable :: s
+    end type str_list_t
+
+    type :: writer_t
+        type(styles_t) :: auto
+        type(builder_t) :: pictures_manifest
+        type(zip_writer_t) :: zip
+        integer :: n_tables = 0, n_pictures = 0
+    end type writer_t
+
+contains
+
+    subroutine odt_write(d, path, st)
+        !! Document d as the OpenDocument text `path`.
+        class(document_t), intent(in) :: d
+        character(*), intent(in) :: path
+        type(status_t), intent(out) :: st
+        type(writer_t) :: w
+        type(builder_t) :: body
+        integer(int8), allocatable :: bytes(:)
+        character(len=:), allocatable :: master, master_styles
+        call new_styles(w%auto, "")
+        ! ODF wants the mimetype first and stored
+        call zip_add(w%zip, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.text"), 0)
+        if (allocated(d%body)) call blocks(d, w, d%body, body)
+        call master_page(d, w, master, master_styles)
+        call zip_add(w%zip, "content.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
+            '<office:document-content ' // NS // '><office:automatic-styles>' // w%auto%xml // &
+            '</office:automatic-styles><office:body><office:text>' // body%str() // &
+            '</office:text></office:body></office:document-content>'))
+        call zip_add(w%zip, "styles.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
+            '<office:document-styles ' // NS // '><office:styles>' // defaults(d) // '</office:styles>' // &
+            '<office:automatic-styles>' // page_layout(d) // master_styles // '</office:automatic-styles>' // &
+            '<office:master-styles>' // master // '</office:master-styles></office:document-styles>'))
+        call zip_add(w%zip, "settings.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
+            '<office:document-settings ' // NS // '><office:settings><config:config-item-set ' // &
+            'config:name="ooo:configuration-settings">' // &
+            setting("ParaSpaceMax", d%para_space_max) // setting("TabsRelativeToIndent", .false.) // &
+            '</config:config-item-set></office:settings></office:document-settings>'))
+        call zip_add(w%zip, "META-INF/manifest.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8"?>' // &
+            '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" ' // &
+            'manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:version="1.3" ' // &
+            'manifest:media-type="application/vnd.oasis.opendocument.text"/>' // &
+            entry("content.xml", "text/xml") // entry("styles.xml", "text/xml") // &
+            entry("settings.xml", "text/xml") // w%pictures_manifest%str() // '</manifest:manifest>'))
+        call zip_finish(w%zip, bytes)
+        call write_file(path, bytes, st)
+    end subroutine odt_write
+
+    ! --- body ----------------------------------------------------------------
+
+    recursive subroutine blocks(d, w, list, b)
+        !! Paragraphs, lists and tables of a block list.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: list(:)
+        type(builder_t), intent(inout) :: b
+        integer :: k, p, j
+        character(len=:), allocatable :: lstyle
+        ! a page break that ends a paragraph: ODF breaks before the next one
+        logical :: brk
+        brk = .false.
+        k = 1
+        do while (k <= size(list))
+            associate (blk => d%blocks(list(k)))
+                if (blk%kind == BLOCK_TABLE) then
+                    call table(d, w, blk%index, b)
+                    brk = .false.
+                    k = k + 1
+                else if (labelled(d, blk%index)) then
+                    ! paragraphs of one list labelled alike; each item states
+                    ! its number, so the labels are the model's whatever
+                    ! interrupts or nests the list
+                    p = blk%index
+                    lstyle = list_style(d, w, p)
+                    call b%add('<text:list text:style-name="' // lstyle // '">')
+                    j = k
+                    do while (j <= size(list))
+                        if (d%blocks(list(j))%kind /= BLOCK_PARA) exit
+                        if (.not. labelled(d, d%blocks(list(j))%index)) exit
+                        if (d%paras(d%blocks(list(j))%index)%list /= d%paras(p)%list) exit
+                        if (list_style(d, w, d%blocks(list(j))%index) /= lstyle) exit
+                        call b%add('<text:list-item' // start_value(d%paras(d%blocks(list(j))%index)%label) // '>')
+                        call paragraph(d, w, d%blocks(list(j))%index, b, brk)
+                        call b%add('</text:list-item>')
+                        j = j + 1
+                    end do
+                    call b%add('</text:list>')
+                    k = j
+                else
+                    call paragraph(d, w, blk%index, b, brk)
+                    k = k + 1
+                end if
+            end associate
+        end do
+    end subroutine blocks
+
+    logical function labelled(d, p)
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: p
+        labelled = .false.
+        if (allocated(d%paras(p)%label)) labelled = len(d%paras(p)%label) > 0
+    end function labelled
+
+    recursive subroutine paragraph(d, w, p, b, brk)
+        !! Paragraph p, after a page break where `brk`; `brk` is set when p
+        !! ends in page breaks, which are left out of it.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: p
+        type(builder_t), intent(inout) :: b
+        logical, intent(inout) :: brk
+        character(len=:), allocatable :: style, tag
+        type(pprops_t) :: pp
+        integer :: j, last
+        pp = d%paras(p)%pp
+        if (brk) pp%page_break_before = 1
+        last = d%paras(p)%first_run + d%paras(p)%n_runs - 1
+        do while (last >= d%paras(p)%first_run)
+            if (d%runs(last)%kind /= RUN_PAGE_BREAK .and. d%runs(last)%change /= CHANGE_DELETE) exit
+            last = last - 1
+        end do
+        brk = last < d%paras(p)%first_run + d%paras(p)%n_runs - 1
+        style = auto_style(w, "paragraph", "P", '<style:paragraph-properties' // para_props(pp) // &
+            '/><style:text-properties' // text_props(d%paras(p)%mark) // '/>')
+        tag = "text:p"
+        if (d%paras(p)%level >= 0 .and. d%paras(p)%level < 10 .and. .not. labelled(d, p)) tag = "text:h"
+        call b%add("<" // tag // ' text:style-name="' // style // '"')
+        if (tag == "text:h") call b%add(' text:outline-level="' // itoa(d%paras(p)%level + 1) // '"')
+        call b%add(">")
+        do j = d%paras(p)%first_run, last
+            call run(d, w, j, b)
+        end do
+        call b%add("</" // tag // ">")
+    end subroutine paragraph
+
+    recursive subroutine run(d, w, r, b)
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: r
+        type(builder_t), intent(inout) :: b
+        character(len=:), allocatable :: style, inner
+        type(builder_t) :: note
+        associate (x => d%runs(r))
+            if (x%change == CHANGE_DELETE) return
+            inner = ""
+            select case (x%kind)
+            case (RUN_TEXT)
+                if (allocated(x%text)) inner = encode(x%text, "text")
+                if (x%field == "page") inner = "<text:page-number>" // inner // "</text:page-number>"
+                if (x%field == "numpages") inner = "<text:page-count>" // inner // "</text:page-count>"
+                if (x%note > 0 .and. x%note <= d%n_notes) then
+                    if (allocated(d%notes(x%note)%blocks)) call blocks(d, w, d%notes(x%note)%blocks, note)
+                    inner = '<text:note text:note-class="' // trim(merge("endnote ", "footnote", &
+                        d%notes(x%note)%endnote)) // '"><text:note-citation>' // inner // &
+                        '</text:note-citation><text:note-body>' // note%str() // '</text:note-body></text:note>'
+                end if
+            case (RUN_TAB)
+                inner = "<text:tab/>"
+            case (RUN_BREAK, RUN_PAGE_BREAK, RUN_COLUMN_BREAK)
+                inner = "<text:line-break/>"
+            case (RUN_IMAGE, RUN_BOX)
+                inner = frame(d, w, r)
+            end select
+            if (len(inner) == 0) return
+            style = auto_style(w, "text", "T", '<style:text-properties' // text_props(x%rp) // '/>')
+            call b%add('<text:span text:style-name="' // style // '">' // inner // '</text:span>')
+        end associate
+    end subroutine run
+
+    recursive function frame(d, w, r) result(s)
+        !! A picture or a text box: in the line, or floating at its offsets
+        !! with its wrapping; a picture's bytes stored under Pictures/.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: r
+        character(len=:), allocatable :: s, data, name, ext, src, wrap, anchor, content
+        type(builder_t) :: inner
+        type(status_t) :: st
+        integer :: dot
+        s = ""
+        associate (x => d%runs(r))
+            if (x%kind == RUN_IMAGE) then
+                if (.not. allocated(x%image)) return
+                src = x%image
+                if (len(src) > 2) then
+                    if (src(1:2) == "./") src = src(3:)
+                end if
+                call d%image(src, data, st)
+                if (.not. st%ok()) return
+                dot = index(src, ".", back=.true.)
+                ext = "png"
+                if (dot > index(src, "/", back=.true.)) ext = src(dot + 1:)
+                w%n_pictures = w%n_pictures + 1
+                name = "Pictures/image" // itoa(w%n_pictures) // "." // ext
+                call zip_add(w%zip, name, str_to_bytes(data))
+                call w%pictures_manifest%add(entry(name, "image/" // ext))
+                content = '<draw:image xlink:href="' // name // &
+                    '" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>'
+            else
+                if (allocated(x%blocks)) call blocks(d, w, x%blocks, inner)
+                content = '<draw:text-box>' // inner%str() // '</draw:text-box>'
+            end if
+            anchor = ' text:anchor-type="as-char"'
+            wrap = ""
+            if (x%floating) then
+                anchor = ' text:anchor-type="' // trim(merge("page     ", "paragraph", trim(x%h_rel) == "page")) // &
+                    '" svg:x="' // pt(int(x%h_off / 635)) // '" svg:y="' // pt(int(x%v_off / 635)) // '"'
+                select case (trim(x%wrap))
+                case ("topAndBottom"); wrap = ' style:wrap="none"'
+                case ("none")
+                    wrap = ' style:wrap="run-through" style:run-through="' // &
+                        trim(merge("background", "foreground", x%behind)) // '"'
+                case default; wrap = ' style:wrap="parallel"'
+                end select
+            end if
+            s = '<draw:frame draw:style-name="' // auto_style(w, "graphic", "G", '<style:graphic-properties' // &
+                wrap // '/>') // '"' // anchor // ' svg:width="' // pt(int(x%cx / 635)) // '" svg:height="' // &
+                pt(int(x%cy / 635)) // '">' // content // '</draw:frame>'
+        end associate
+    end function frame
+
+    recursive subroutine table(d, w, t, b)
+        !! A table: its columns, rows and cells, spanned cells covering
+        !! those they span.
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: t
+        type(builder_t), intent(inout) :: b
+        integer :: r, c, j, down
+        character(len=:), allocatable :: style
+        w%n_tables = w%n_tables + 1
+        associate (x => d%tables(t))
+            call b%add('<table:table table:name="Table' // itoa(w%n_tables) // '">')
+            if (allocated(x%grid)) then
+                do j = 1, size(x%grid)
+                    style = auto_style(w, "table-column", "C", '<style:table-column-properties ' // &
+                        'style:column-width="' // pt(x%grid(j)) // '"/>')
+                    call b%add('<table:table-column table:style-name="' // style // '"/>')
+                end do
+            end if
+            do r = 1, size(x%rows)
+                call b%add('<table:table-row>')
+                do c = 1, size(x%rows(r)%cells)
+                    associate (cell => x%rows(r)%cells(c))
+                        if (cell%vmerge == VMERGE_CONTINUE) then
+                            call b%add(repeat('<table:covered-table-cell/>', max(1, cell%span)))
+                            cycle
+                        end if
+                        style = auto_style(w, "table-cell", "Ce", '<style:table-cell-properties' // &
+                            cell_props(cell%tc) // '/>')
+                        call b%add('<table:table-cell table:style-name="' // style // '" office:value-type="string"')
+                        if (cell%span > 1) call b%add(' table:number-columns-spanned="' // itoa(cell%span) // '"')
+                        if (cell%vmerge == VMERGE_RESTART) then
+                            down = rows_below(x, r, cell%col)
+                            if (down > 1) call b%add(' table:number-rows-spanned="' // itoa(down) // '"')
+                        end if
+                        call b%add('>')
+                        if (allocated(cell%blocks)) call blocks(d, w, cell%blocks, b)
+                        call b%add('</table:table-cell>')
+                        if (cell%span > 1) call b%add(repeat('<table:covered-table-cell/>', cell%span - 1))
+                    end associate
+                end do
+                call b%add('</table:table-row>')
+            end do
+            call b%add('</table:table>')
+        end associate
+    end subroutine table
+
+    integer function rows_below(x, r, col) result(n)
+        !! The rows a vertically merged cell spans from row r.
+        type(table_t), intent(in) :: x
+        integer, intent(in) :: r, col
+        integer :: rr, c
+        logical :: more
+        n = 1
+        do rr = r + 1, size(x%rows)
+            more = .false.
+            do c = 1, size(x%rows(rr)%cells)
+                if (x%rows(rr)%cells(c)%col == col .and. x%rows(rr)%cells(c)%vmerge == VMERGE_CONTINUE) more = .true.
+            end do
+            if (.not. more) return
+            n = n + 1
+        end do
+    end function rows_below
+
+    ! --- properties ----------------------------------------------------------
+
+    function text_props(r) result(a)
+        !! Every run property the model resolves, so nothing is inherited.
+        type(rprops_t), intent(in) :: r
+        character(len=:), allocatable :: a
+        a = three("font-weight", trim(merge("bold  ", "normal", on(r%bold)))) // &
+            three("font-style", trim(merge("italic", "normal", on(r%italic)))) // &
+            ' style:text-underline-style="' // trim(merge("solid", "none ", on(r%underline))) // '"' // &
+            ' style:text-line-through-style="' // trim(merge("solid", "none ", on(r%strike))) // '"' // &
+            ' fo:font-variant="' // trim(merge("small-caps", "normal    ", on(r%small_caps))) // '"' // &
+            ' fo:text-transform="' // trim(merge("uppercase", "none     ", on(r%caps))) // '"'
+        if (r%size /= UNSET .and. r%size > 0) a = a // three("font-size", pt(10 * r%size))
+        if (len_trim(r%font) > 0) a = a // ' fo:font-family="' // xml_escape(trim(r%font), attribute=.true.) // '"'
+        if (r%color == UNSET .or. r%color < 0) then
+            a = a // ' style:use-window-font-color="true"'
+        else
+            a = a // ' fo:color="' // hex(r%color) // '"'
+        end if
+        if (r%highlight /= UNSET .and. r%highlight >= 0) then
+            a = a // ' fo:background-color="' // hex(r%highlight) // '"'
+        else if (r%shade /= UNSET .and. r%shade >= 0) then
+            a = a // ' fo:background-color="' // hex(r%shade) // '"'
+        end if
+        select case (r%valign)
+        case (VALIGN_SUPER)
+            a = a // ' style:text-position="super 58%"'
+        case (VALIGN_SUB)
+            a = a // ' style:text-position="sub 58%"'
+        end select
+        if (on(r%vanish)) a = a // ' text:display="none"'
+    end function text_props
+
+    function para_props(p) result(a)
+        type(pprops_t), intent(in) :: p
+        character(len=:), allocatable :: a
+        a = ' fo:margin-left="' // pt(set(p%ind_left)) // '" fo:margin-right="' // pt(set(p%ind_right)) // &
+            '" fo:text-indent="' // pt(set(p%ind_first)) // '" fo:margin-top="' // pt(set(p%space_before)) // &
+            '" fo:margin-bottom="' // pt(set(p%space_after)) // '"'
+        select case (p%align)
+        case (ALIGN_CENTER); a = a // ' fo:text-align="center"'
+        case (ALIGN_RIGHT); a = a // ' fo:text-align="end"'
+        case (ALIGN_BOTH); a = a // ' fo:text-align="justify"'
+        case default; a = a // ' fo:text-align="start"'
+        end select
+        if (p%line /= UNSET) then
+            select case (p%line_rule)
+            case (LINE_EXACT)
+                a = a // ' fo:line-height="' // pt(p%line) // '"'
+            case (LINE_AT_LEAST)
+                a = a // ' style:line-height-at-least="' // pt(p%line) // '"'
+            case default
+                a = a // ' fo:line-height="' // num(100.0 * p%line / 240.0) // '%"'
+            end select
+        end if
+        if (on(p%keep_next)) a = a // ' fo:keep-with-next="always"'
+        if (on(p%keep_lines)) a = a // ' fo:keep-together="always"'
+        if (on(p%page_break_before)) a = a // ' fo:break-before="page"'
+    end function para_props
+
+    function cell_props(tc) result(a)
+        type(tcprops_t), intent(in) :: tc
+        character(len=:), allocatable :: a
+        character(len=6), parameter :: SIDE(4) = [character(len=6) :: "top", "left", "bottom", "right"]
+        integer :: e
+        a = ""
+        if (tc%fill /= UNSET .and. tc%fill >= 0) a = a // ' fo:background-color="' // hex(tc%fill) // '"'
+        do e = 1, 4
+            if (tc%edge(e)%style == UNSET .or. tc%edge(e)%style == BORDER_NONE) then
+                a = a // ' fo:border-' // trim(SIDE(e)) // '="none"'
+            else
+                a = a // ' fo:border-' // trim(SIDE(e)) // '="' // num(tc%edge(e)%size / 8.0) // 'pt ' // &
+                    trim(merge("double", "solid ", tc%edge(e)%style == BORDER_DOUBLE)) // ' ' // &
+                    hex(max(0, tc%edge(e)%color)) // '"'
+            end if
+        end do
+    end function cell_props
+
+    function list_style(d, w, p) result(name)
+        !! A one-level list style that labels paragraphs as p is labelled:
+        !! its bullet, or its number's format with the text around it (a
+        !! label "1.4" is the number 4 after the text "1.").
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        integer, intent(in) :: p
+        character(len=:), allocatable :: name, level, fmt, before, after
+        integer :: lo, hi, v
+        call parse_label(d%paras(p)%label, fmt, lo, hi, v)
+        if (len(fmt) > 0) then
+            before = d%paras(p)%label(:lo - 1)
+            after = d%paras(p)%label(hi + 1:)
+            level = '<text:list-level-style-number text:level="1" style:num-format="' // fmt // '"' // &
+                ' style:num-prefix="' // xml_escape(before, attribute=.true.) // '" style:num-suffix="' // &
+                xml_escape(after, attribute=.true.) // '">'
+        else
+            level = '<text:list-level-style-bullet text:level="1" text:bullet-char="' // &
+                xml_escape(first_char(d%paras(p)%label), attribute=.true.) // '">'
+        end if
+        level = level // '<style:list-level-properties text:list-level-position-and-space-mode="label-alignment">' // &
+            '<style:list-level-label-alignment text:label-followed-by="' // followed(d%paras(p)%label_suffix) // &
+            '" fo:text-indent="' // pt(set(d%paras(p)%pp%ind_first)) // '" fo:margin-left="' // &
+            pt(set(d%paras(p)%pp%ind_left)) // '"/></style:list-level-properties>'
+        if (len(fmt) > 0) then
+            level = level // '</text:list-level-style-number>'
+        else
+            level = level // '</text:list-level-style-bullet>'
+        end if
+        name = auto_style(w, "list", "L", level)
+    end function list_style
+
+    subroutine parse_label(label, fmt, lo, hi, v)
+        !! A numbered label's number: its format ("1", "a", "A", "i", "I",
+        !! "" for a bullet), its bytes lo..hi and its value. The number is the
+        !! last run of digits; else one letter or a Roman numeral between
+        !! marks ("(a)", "A-", "iv."). A lone letter ("o") is a bullet.
+        character(*), intent(in) :: label
+        character(len=:), allocatable, intent(out) :: fmt
+        integer, intent(out) :: lo, hi, v
+        integer :: ios
+        fmt = ""
+        lo = 0
+        hi = 0
+        v = 0
+        hi = scan(label, "0123456789", back=.true.)
+        if (hi > 0) then
+            lo = hi
+            do while (lo > 1)
+                if (scan(label(lo - 1:lo - 1), "0123456789") == 0) exit
+                lo = lo - 1
+            end do
+            read (label(lo:hi), *, iostat=ios) v
+            if (ios == 0) fmt = "1"
+            return
+        end if
+        ! letters between marks: "(a)", "A-", "iv."
+        lo = scan(label, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        if (lo == 0 .or. len(label) < 2) return
+        hi = lo + verify(label(lo:), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") - 2
+        if (hi < lo) hi = len(label)
+        if (scan(label(hi + 1:), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") > 0) then
+            lo = 0
+            hi = 0
+            return
+        end if
+        if (verify(label(lo:hi), "ivxlcdm") == 0 .and. (hi > lo .or. scan(label(lo:lo), "ivx") > 0)) then
+            fmt = "i"
+            v = roman_value(label(lo:hi))
+        else if (verify(label(lo:hi), "IVXLCDM") == 0 .and. (hi > lo .or. scan(label(lo:lo), "IVX") > 0)) then
+            fmt = "I"
+            v = roman_value(label(lo:hi))
+        else if (hi == lo .and. scan(label(lo:lo), "abcdefghijklmnopqrstuvwxyz") > 0) then
+            fmt = "a"
+            v = iachar(label(lo:lo)) - iachar("a") + 1
+        else if (hi == lo) then
+            fmt = "A"
+            v = iachar(label(lo:lo)) - iachar("A") + 1
+        else
+            lo = 0
+            hi = 0
+        end if
+    end subroutine parse_label
+
+    integer function roman_value(s) result(v)
+        character(*), intent(in) :: s
+        integer :: k, a, b
+        v = 0
+        do k = 1, len(s)
+            a = digit(s(k:k))
+            b = 0
+            if (k < len(s)) b = digit(s(k + 1:k + 1))
+            if (a < b) then
+                v = v - a
+            else
+                v = v + a
+            end if
+        end do
+    contains
+        integer function digit(c)
+            character, intent(in) :: c
+            select case (c)
+            case ("i", "I"); digit = 1
+            case ("v", "V"); digit = 5
+            case ("x", "X"); digit = 10
+            case ("l", "L"); digit = 50
+            case ("c", "C"); digit = 100
+            case ("d", "D"); digit = 500
+            case ("m", "M"); digit = 1000
+            case default; digit = 0
+            end select
+        end function digit
+    end function roman_value
+
+    function start_value(label) result(s)
+        !! The list item's own number, as its start value.
+        character(*), intent(in) :: label
+        character(len=:), allocatable :: s, fmt
+        integer :: lo, hi, v
+        call parse_label(label, fmt, lo, hi, v)
+        s = ""
+        if (len(fmt) > 0) s = ' text:start-value="' // itoa(v) // '"'
+    end function start_value
+
+    function first_char(s) result(c)
+        !! The first UTF-8 character of s.
+        character(*), intent(in) :: s
+        character(len=:), allocatable :: c
+        integer :: n
+        n = 1
+        if (len(s) == 0) then
+            c = ""
+            return
+        end if
+        if (iachar(s(1:1)) >= 240) then
+            n = 4
+        else if (iachar(s(1:1)) >= 224) then
+            n = 3
+        else if (iachar(s(1:1)) >= 192) then
+            n = 2
+        end if
+        c = s(1:min(n, len(s)))
+    end function first_char
+
+    function followed(suffix) result(s)
+        character(*), intent(in) :: suffix
+        character(len=:), allocatable :: s
+        select case (trim(suffix))
+        case ("space"); s = "space"
+        case ("nothing"); s = "nothing"
+        case default; s = "listtab"
+        end select
+    end function followed
+
+    ! --- styles and the page -------------------------------------------------
+
+    function auto_style(w, family, prefix, children) result(name)
+        !! The automatic style of this family with these children, made once.
+        type(writer_t), intent(inout) :: w
+        character(*), intent(in) :: family, prefix, children
+        character(len=:), allocatable :: name, key
+        type(str_list_t), allocatable :: grown(:)
+        integer :: k
+        key = family // "|" // children
+        do k = 1, w%auto%n
+            if (w%auto%keys(k)%s == key) then
+                name = w%auto%tag // prefix // itoa(k)
+                return
+            end if
+        end do
+        if (w%auto%n == size(w%auto%keys)) then
+            allocate (grown(2 * w%auto%n))
+            grown(1:w%auto%n) = w%auto%keys(1:w%auto%n)
+            call move_alloc(grown, w%auto%keys)
+        end if
+        w%auto%n = w%auto%n + 1
+        w%auto%keys(w%auto%n)%s = key
+        name = w%auto%tag // prefix // itoa(w%auto%n)
+        if (family == "list") then
+            w%auto%xml = w%auto%xml // '<text:list-style style:name="' // name // '">' // children // &
+                '</text:list-style>'
+        else
+            w%auto%xml = w%auto%xml // '<style:style style:name="' // name // '" style:family="' // family // &
+                '">' // children // '</style:style>'
+        end if
+    end function auto_style
+
+    function defaults(d) result(s)
+        !! The default paragraph style: the document's defaults.
+        class(document_t), intent(in) :: d
+        character(len=:), allocatable :: s
+        s = '<style:default-style style:family="paragraph"><style:paragraph-properties' // &
+            ' style:tab-stop-distance="' // pt(d%default_tab) // '"/><style:text-properties' // &
+            text_props(d%default_rp) // '/></style:default-style>' // &
+            '<style:style style:name="Standard" style:family="paragraph"/>'
+    end function defaults
+
+    function page_layout(d) result(s)
+        class(document_t), intent(in) :: d
+        character(len=:), allocatable :: s
+        type(section_t) :: sec
+        if (allocated(d%sections)) then
+            if (size(d%sections) > 0) sec = d%sections(1)
+        end if
+        s = '<style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="' // &
+            pt(sec%page_w) // '" fo:page-height="' // pt(sec%page_h) // '" fo:margin-top="' // pt(sec%top) // &
+            '" fo:margin-bottom="' // pt(sec%bottom) // '" fo:margin-left="' // pt(sec%left) // &
+            '" fo:margin-right="' // pt(sec%right) // '"/></style:page-layout>'
+    end function page_layout
+
+    subroutine new_styles(a, tag)
+        type(styles_t), intent(out) :: a
+        character(*), intent(in) :: tag
+        a%xml = ""
+        a%tag = tag
+        allocate (a%keys(16))
+    end subroutine new_styles
+
+    subroutine master_page(d, w, s, auto)
+        !! The master page with the first section's header and footer, and
+        !! the automatic styles they use (styles.xml's own).
+        class(document_t), intent(in) :: d
+        type(writer_t), intent(inout) :: w
+        character(len=:), allocatable, intent(out) :: s, auto
+        type(builder_t) :: hb, fb
+        type(styles_t) :: content
+        content = w%auto
+        call new_styles(w%auto, "M")
+        s = '<style:master-page style:name="Standard" style:page-layout-name="pm1">'
+        if (allocated(d%sections)) then
+            if (size(d%sections) > 0) then
+                if (allocated(d%sections(1)%header_blocks)) then
+                    if (size(d%sections(1)%header_blocks) > 0) then
+                        call blocks(d, w, d%sections(1)%header_blocks, hb)
+                        s = s // '<style:header>' // hb%str() // '</style:header>'
+                    end if
+                end if
+                if (allocated(d%sections(1)%footer_blocks)) then
+                    if (size(d%sections(1)%footer_blocks) > 0) then
+                        call blocks(d, w, d%sections(1)%footer_blocks, fb)
+                        s = s // '<style:footer>' // fb%str() // '</style:footer>'
+                    end if
+                end if
+            end if
+        end if
+        s = s // '</style:master-page>'
+        auto = w%auto%xml
+        w%auto = content
+    end subroutine master_page
+
+    ! --- helpers -------------------------------------------------------------
+
+    function three(name, v) result(a)
+        character(*), intent(in) :: name, v
+        character(len=:), allocatable :: a
+        a = ' fo:' // name // '="' // v // '" style:' // name // '-asian="' // v // '" style:' // name // &
+            '-complex="' // v // '"'
+    end function three
+
+    function setting(name, v) result(s)
+        character(*), intent(in) :: name
+        logical, intent(in) :: v
+        character(len=:), allocatable :: s
+        s = '<config:config-item config:name="' // name // '" config:type="boolean">' // &
+            trim(merge("true ", "false", v)) // '</config:config-item>'
+    end function setting
+
+    function entry(path, media) result(s)
+        character(*), intent(in) :: path, media
+        character(len=:), allocatable :: s
+        s = '<manifest:file-entry manifest:full-path="' // path // '" manifest:media-type="' // media // '"/>'
+    end function entry
+
+    logical function on(v)
+        integer, intent(in) :: v
+        on = v /= UNSET .and. v > 0
+    end function on
+
+    integer function set(v)
+        integer, intent(in) :: v
+        set = v
+        if (v == UNSET) set = 0
+    end function set
+
+    function pt(twips) result(s)
+        !! Twips as points, exactly: twips are twentieths of a point.
+        integer, intent(in) :: twips
+        character(len=:), allocatable :: s
+        s = num(twips / 20.0) // "pt"
+    end function pt
+
+    function num(v) result(s)
+        real, intent(in) :: v
+        character(len=:), allocatable :: s
+        character(len=32) :: buf
+        write (buf, '(f0.2)') v
+        s = trim(buf)
+        if (s(len(s) - 2:) == ".00") s = s(:len(s) - 3)
+        if (s(1:1) == ".") s = "0" // s
+        if (s(1:2) == "-.") s = "-0" // s(2:)
+    end function num
+
+    function hex(c) result(s)
+        integer, intent(in) :: c
+        character(len=7) :: s
+        write (s, '("#",z6.6)') c
+    end function hex
+
+    function itoa(i) result(s)
+        integer, intent(in) :: i
+        character(len=:), allocatable :: s
+        character(len=16) :: buf
+        write (buf, '(i0)') i
+        s = trim(buf)
+    end function itoa
+
+end module fortodf_write

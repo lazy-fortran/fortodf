@@ -83,6 +83,8 @@ program test_fortodf
         "the page layout and the default tab stop")
     call check(.not. d%para_space_max, "LibreOffice adds the spaces between paragraphs")
     call check_editing(bytes)
+    call check_writing(bytes)
+    call check_merged_cells()
     call check_sheet()
     if (failures > 0) error stop 1
     print '(a)', "fortodf: all checks passed"
@@ -268,6 +270,111 @@ contains
         call e%insert(edit_place_t(p, 0, 0), "x", st, author="Tester")
         call check(.not. st%ok(), "tracked changes are refused for now")
     end subroutine check_editing
+
+    subroutine check_writing(original)
+        !! The model written as a new file reads back as the same model, and
+        !! LibreOffice opens it.
+        integer(int8), intent(in) :: original(:)
+        type(odt_t) :: o, back
+        type(status_t) :: st
+        character(len=:), allocatable :: dir, diff
+        integer :: n
+        dir = "build/test_fortodf_edit"
+        call execute_command_line("mkdir -p " // dir)
+        call odt_open(original, o, st)
+        call odt_write(o, dir // "/written.odt", st)
+        call check(st%ok(), "the model is written")
+        call odt_open_file(dir // "/written.odt", back, st)
+        diff = "not read"
+        if (st%ok()) diff = doc_diff(o, back)
+        call check(diff == "", "the written file reads back as the same model: " // diff)
+        call check(back%n_notes == 1 .and. back%paras(back%blocks(back%body(3))%index)%label == &
+            o%paras(o%blocks(o%body(3))%index)%label, "the footnote and the list label are kept")
+        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        if (n == 0) then
+            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt written.odt " // &
+                "> /dev/null 2>&1 && grep -q 'wide' written.txt", exitstat=n)
+            call check(n == 0, "LibreOffice opens the written file")
+        end if
+        call check_page_break_written()
+        call check_labels_written()
+    end subroutine check_writing
+
+    subroutine check_labels_written()
+        !! List labels written exactly: numbers going on after an interruption,
+        !! letters and Roman numerals between marks, multi-level numbers and
+        !! bullets.
+        character(len=8), parameter :: LABELS(7) = [character(len=8) :: "2.", "3.", "(b)", "iv.", "1.4", "A-", "o"]
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        integer :: p, r, k
+        logical :: same
+        allocate (m%body(0), m%sections(1))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        do k = 1, size(LABELS)
+            p = doc_add_para(m, pprops_t(ind_left=720, ind_first=-360), rprops_t())
+            m%paras(p)%label = trim(LABELS(k))
+            m%paras(p)%list = 1
+            r = doc_add_run(m, RUN_TEXT, "item", rprops_t())
+            m%paras(p)%n_runs = 1
+            call doc_add_block(m, BLOCK_PARA, p, m%body)
+        end do
+        call odt_write(m, "build/test_fortodf_edit/labels.odt", st)
+        call odt_open_file("build/test_fortodf_edit/labels.odt", back, st)
+        same = st%ok() .and. back%n_paras == size(LABELS)
+        if (same) same = doc_diff(m, back) == ""
+        call check(same, "list labels written exactly")
+    end subroutine check_labels_written
+
+    subroutine check_page_break_written()
+        !! A page break ending a paragraph is written as one before the next.
+        type(document_t) :: m
+        type(odt_t) :: back
+        type(status_t) :: st
+        integer :: p, r
+        allocate (m%body(0), m%sections(1))
+        m%default_rp%size = 24
+        m%default_rp%font = "Liberation Serif"
+        p = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "a", rprops_t())
+        r = doc_add_run(m, RUN_PAGE_BREAK, "", rprops_t())
+        m%paras(p)%n_runs = 2
+        call doc_add_block(m, BLOCK_PARA, p, m%body)
+        p = doc_add_para(m, pprops_t(), rprops_t())
+        r = doc_add_run(m, RUN_TEXT, "b", rprops_t())
+        m%paras(p)%n_runs = 1
+        call doc_add_block(m, BLOCK_PARA, p, m%body)
+        call odt_write(m, "build/test_fortodf_edit/break.odt", st)
+        call odt_open_file("build/test_fortodf_edit/break.odt", back, st)
+        call check(st%ok() .and. back%paras(2)%pp%page_break_before == 1 .and. doc_diff(m, back) == "", &
+            "a page break ending a paragraph breaks before the next")
+    end subroutine check_page_break_written
+
+    subroutine check_merged_cells()
+        !! A cell spanning two columns and two rows: the row below holds one
+        !! continued cell as wide as it.
+        type(zip_writer_t) :: zz
+        integer(int8), allocatable :: b(:)
+        type(odt_t) :: o
+        type(status_t) :: st
+        integer :: t
+        call zip_add(zz, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.text"), 0)
+        call zip_add(zz, "content.xml", str_to_bytes('<office:document-content ' // NS // '><office:body>' // &
+            '<office:text><table:table><table:table-column table:number-columns-repeated="3"/>' // &
+            '<table:table-row><table:table-cell table:number-columns-spanned="2" table:number-rows-spanned="2">' // &
+            '<text:p>big</text:p></table:table-cell><table:covered-table-cell/><table:table-cell><text:p>a' // &
+            '</text:p></table:table-cell></table:table-row><table:table-row><table:covered-table-cell/>' // &
+            '<table:covered-table-cell/><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row>' // &
+            '</table:table></office:text></office:body></office:document-content>'))
+        call zip_finish(zz, b)
+        call odt_open(b, o, st)
+        t = o%blocks(o%body(1))%index
+        call check(st%ok() .and. size(o%tables(t)%rows(2)%cells) == 2 .and. &
+            o%tables(t)%rows(2)%cells(1)%span == 2 .and. o%tables(t)%rows(2)%cells(1)%vmerge == VMERGE_CONTINUE &
+            .and. o%tables(t)%rows(2)%cells(2)%col == 3, "a continued cell as wide as the merged cell above")
+    end subroutine check_merged_cells
 
     integer function count_of(s, what) result(n)
         character(*), intent(in) :: s, what
