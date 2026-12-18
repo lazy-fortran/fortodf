@@ -15,6 +15,7 @@ module fortodf_text
         xml_ns_number, xml_is, XML_ELEMENT, XML_TEXT, XML_CDATA
     use fortzip, only: zip_archive_t, zip_open, zip_read, ZIP_OK
     use fortdoc
+    use fortdoc_edit, only: editable_t, edit_place_t
     use fortodf_units, only: odf_twips, odf_percent, odf_color, odf_is_percent
     use fortodf_chart, only: odf_chart_read, is_odf_chart
     implicit none
@@ -55,7 +56,7 @@ module fortodf_text
         integer :: value(10) = 0
     end type counter_t
 
-    type, public, extends(document_t) :: odt_t
+    type, public, extends(editable_t) :: odt_t
         !! An OpenDocument text: the common model with the package and its
         !! content and styles XML.
         type(zip_archive_t) :: zip
@@ -74,9 +75,124 @@ module fortodf_text
         integer :: n_pending = 0
         ! spreadsheets: the cell style names behind d%cell_styles
         character(len=128), allocatable :: cell_style_names(:)
+        ! content.xml (1) and styles.xml (2) changed by edits, saved anew
+        logical :: edited(2) = .false.
     contains
         procedure :: image => odt_image
+        ! the format-independent edits (fortdoc_edit), in fortodf_editable
+        procedure :: insert => odt_e_insert
+        procedure :: delete => odt_e_delete
+        procedure :: split => odt_e_split
+        procedure :: format => odt_e_format
+        procedure :: para_style => odt_e_para_style
+        procedure :: para_prop => odt_e_para_prop
+        procedure :: list => odt_e_list
+        procedure :: review => odt_e_review
+        procedure :: insert_picture => odt_e_insert_picture
+        procedure :: insert_table => odt_e_insert_table
+        procedure :: insert_row => odt_e_insert_row
+        procedure :: delete_row => odt_e_delete_row
+        procedure :: save => odt_e_save
+        procedure :: part_count => odt_e_part_count
+        procedure :: part_text => odt_e_part_text
+        procedure :: restore => odt_e_restore
     end type odt_t
+
+    interface
+        module subroutine odt_e_insert(d, at, text, st, author)
+            class(odt_t), intent(inout) :: d
+            type(edit_place_t), intent(in) :: at
+            character(*), intent(in) :: text
+            type(status_t), intent(out) :: st
+            character(*), intent(in), optional :: author
+        end subroutine odt_e_insert
+        module subroutine odt_e_delete(d, from, to, st, author)
+            class(odt_t), intent(inout) :: d
+            type(edit_place_t), intent(in) :: from, to
+            type(status_t), intent(out) :: st
+            character(*), intent(in), optional :: author
+        end subroutine odt_e_delete
+        module subroutine odt_e_split(d, at, st, author)
+            class(odt_t), intent(inout) :: d
+            type(edit_place_t), intent(in) :: at
+            type(status_t), intent(out) :: st
+            character(*), intent(in), optional :: author
+        end subroutine odt_e_split
+        module subroutine odt_e_format(d, from, to, prop, value, st)
+            class(odt_t), intent(inout) :: d
+            type(edit_place_t), intent(in) :: from, to
+            integer, intent(in) :: prop
+            character(*), intent(in) :: value
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_format
+        module subroutine odt_e_para_style(d, para, style, st)
+            class(odt_t), intent(inout) :: d
+            integer, intent(in) :: para
+            character(*), intent(in) :: style
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_para_style
+        module subroutine odt_e_para_prop(d, para, prop, value, st)
+            class(odt_t), intent(inout) :: d
+            integer, intent(in) :: para, prop
+            character(*), intent(in) :: value
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_para_prop
+        module subroutine odt_e_list(d, first, last, kind, st)
+            class(odt_t), intent(inout) :: d
+            integer, intent(in) :: first, last
+            character(*), intent(in) :: kind
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_list
+        module subroutine odt_e_review(d, accept, first, last, st)
+            class(odt_t), intent(inout) :: d
+            logical, intent(in) :: accept
+            integer, intent(in) :: first, last
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_review
+        module subroutine odt_e_insert_picture(d, at, bytes, ext, cx, cy, st)
+            class(odt_t), intent(inout) :: d
+            type(edit_place_t), intent(in) :: at
+            integer(int8), intent(in) :: bytes(:)
+            character(*), intent(in) :: ext
+            integer(int64), intent(in) :: cx, cy
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_insert_picture
+        module subroutine odt_e_insert_table(d, para, rows, cols, st)
+            class(odt_t), intent(inout) :: d
+            integer, intent(in) :: para, rows, cols
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_insert_table
+        module subroutine odt_e_insert_row(d, para, below, st)
+            class(odt_t), intent(inout) :: d
+            integer, intent(in) :: para
+            logical, intent(in) :: below
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_insert_row
+        module subroutine odt_e_delete_row(d, para, st)
+            class(odt_t), intent(inout) :: d
+            integer, intent(in) :: para
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_delete_row
+        module subroutine odt_e_save(d, path, st)
+            class(odt_t), intent(in) :: d
+            character(*), intent(in) :: path
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_save
+        module integer function odt_e_part_count(d)
+            class(odt_t), intent(in) :: d
+        end function odt_e_part_count
+        module subroutine odt_e_part_text(d, k, name, text)
+            class(odt_t), intent(in) :: d
+            integer, intent(in) :: k
+            character(len=:), allocatable, intent(out) :: name, text
+        end subroutine odt_e_part_text
+        module subroutine odt_e_restore(d, name, text, st)
+            class(odt_t), intent(inout) :: d
+            character(*), intent(in) :: name, text
+            type(status_t), intent(out) :: st
+        end subroutine odt_e_restore
+    end interface
+
 
 contains
 
@@ -98,23 +214,29 @@ contains
         integer(int8), intent(in) :: bytes(:)
         type(odt_t), intent(out) :: d
         type(status_t), intent(out) :: st
-        character(len=:), allocatable :: text
-        integer :: zst, k, office_text
+        character(len=:), allocatable :: content, styles
+        integer :: zst
         call zip_open(bytes, d%zip, zst)
         if (zst /= ZIP_OK) then
             st = status_fail(STD_ERR_FORMAT, "not a zip package")
             return
         end if
-        call part(d, "content.xml", text, st)
+        call part(d, "content.xml", content, st)
         if (.not. st%ok()) return
-        call xml_parse(text, d%xml(1), st)
+        call part(d, "styles.xml", styles, st)
+        if (.not. st%ok()) styles = "<office:document-styles xmlns:office='" // NS_OFFICE // "'/>"
+        call odt_load(d, content, styles, st)
+    end subroutine odt_open
+
+    subroutine odt_load(d, content, styles, st)
+        !! The model read from the texts of content.xml and styles.xml.
+        type(odt_t), intent(inout) :: d
+        character(*), intent(in) :: content, styles
+        type(status_t), intent(out) :: st
+        integer :: k, office_text
+        call xml_parse(content, d%xml(1), st)
         if (.not. st%ok()) return
-        call part(d, "styles.xml", text, st)
-        if (st%ok()) then
-            call xml_parse(text, d%xml(2), st)
-        else
-            call xml_parse("<office:document-styles xmlns:office='" // NS_OFFICE // "'/>", d%xml(2), st)
-        end if
+        call xml_parse(styles, d%xml(2), st)
         if (.not. st%ok()) return
         do k = 1, 2
             d%ns(k, N_OFFICE) = xml_ns_number(d%xml(k), NS_OFFICE)
@@ -148,7 +270,33 @@ contains
         end if
         call blocks_of(d, 1, office_text, d%body, 0)
         d%sections(size(d%sections))%last_block = size(d%body)
-    end subroutine odt_open
+    end subroutine odt_load
+
+    subroutine odt_reload(d, content, styles, st)
+        !! The model read again from new texts of content.xml and styles.xml;
+        !! a text that differs from the one read is saved anew.
+        type(odt_t), intent(inout) :: d
+        character(*), intent(in) :: content, styles
+        type(status_t), intent(out) :: st
+        type(zip_archive_t), allocatable :: zip
+        character(len=:), allocatable :: c, s
+        logical :: edited(2)
+        ! copies, as the texts may be the model's own
+        c = content
+        s = styles
+        edited = d%edited
+        if (content /= d%xml(1)%text .or. len(content) /= len(d%xml(1)%text)) edited(1) = .true.
+        if (styles /= d%xml(2)%text .or. len(styles) /= len(d%xml(2)%text)) edited(2) = .true.
+        allocate (zip, source=d%zip)
+        call clear(d)
+        d%zip = zip
+        d%edited = edited
+        call odt_load(d, c, s, st)
+    end subroutine odt_reload
+
+    subroutine clear(d)
+        type(odt_t), intent(out) :: d
+    end subroutine clear
 
     subroutine settings(d)
         !! LibreOffice's layout switches of settings.xml: paragraph spacing
@@ -1174,9 +1322,13 @@ contains
                     space = .true.
                 case ("tab")
                     r = doc_add_run(d, RUN_TAB, "", rp)
+                    d%runs(r)%part = k
+                    d%runs(r)%node = c
                     space = .false.
                 case ("line-break")
                     r = doc_add_run(d, RUN_BREAK, "", rp)
+                    d%runs(r)%part = k
+                    d%runs(r)%node = c
                     space = .true.
                 case ("page-number")
                     call text_run(d, xml_content(d%xml(k), c), rp, link, k, c)

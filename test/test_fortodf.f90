@@ -4,7 +4,7 @@ program test_fortodf
     !! bulleted list with its label and indents, spaces collapsed and kept,
     !! a table with a spanned cell, a footnote and the page layout.
     use iso_fortran_env, only: int8
-    use fortstd, only: status_t, str_to_bytes
+    use fortstd, only: status_t, str_to_bytes, read_file
     use fortzip, only: zip_writer_t, zip_add, zip_finish
     use fortdoc
     use fortodf
@@ -21,6 +21,12 @@ program test_fortodf
     type(status_t) :: st
     integer :: failures = 0, p, t
     call zip_add(z, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.text"), 0)
+    call zip_add(z, "META-INF/manifest.xml", str_to_bytes('<manifest:manifest xmlns:manifest=' // &
+        '"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2"><manifest:file-entry ' // &
+        'manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>' // &
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>' // &
+        '<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>' // &
+        '</manifest:manifest>'))
     call zip_add(z, "styles.xml", str_to_bytes('<office:document-styles ' // NS // '>' // &
         '<office:font-face-decls><style:font-face style:name="Lib" svg:font-family="''Liberation Sans''"/>' // &
         '</office:font-face-decls><office:styles><style:default-style style:family="paragraph">' // &
@@ -76,6 +82,7 @@ program test_fortodf
     call check(d%sections(1)%page_w == 11906 .and. d%sections(1)%left == 1134 .and. d%default_tab == 709, &
         "the page layout and the default tab stop")
     call check(.not. d%para_space_max, "LibreOffice adds the spaces between paragraphs")
+    call check_editing(bytes)
     call check_sheet()
     if (failures > 0) error stop 1
     print '(a)', "fortodf: all checks passed"
@@ -183,6 +190,93 @@ contains
             end if
         end associate
     end subroutine check_sheet
+
+    subroutine check_editing(original)
+        !! Edits through the format-independent interface: the unchanged
+        !! save is the original, text typed into and deleted from runs and
+        !! spans keeps its spaces and the footnote, a paragraph split and
+        !! joined again, bold over a span, paragraph properties and a style,
+        !! the saved file read as edited, and undo.
+        integer(int8), intent(in) :: original(:)
+        class(editable_t), allocatable :: e
+        type(odt_t) :: o, back
+        type(status_t) :: st
+        integer(int8), allocatable :: saved(:)
+        integer :: p, n, r
+        character(len=:), allocatable :: dir, name, text
+        dir = "build/test_fortodf_edit"
+        call execute_command_line("mkdir -p " // dir)
+        call odt_open(original, o, st)
+        call o%save(dir // "/same.odt", st)
+        call read_file(dir // "/same.odt", saved, st)
+        call check(st%ok() .and. size(saved) == size(original), "an unchanged save has the original size")
+        if (size(saved) == size(original)) call check(all(saved == original), "an unchanged save is the original")
+        allocate (e, source=o)
+        call e%part_text(1, name, text)
+        p = e%blocks(e%body(2))%index
+        n = size(e%body)
+        call check(doc_para_text(e, p) == "a b  c1", "the paragraph's text before editing")
+        call e%insert(doc_place_at(e, p, 1), "X", st)
+        call check(st%ok() .and. doc_para_text(e, p) == "aX b  c1", "text typed into a run")
+        call e%insert(doc_place_at(e, p, 0), "  ", st)
+        call check(st%ok() .and. doc_para_text(e, p) == "  aX b  c1", "typed spaces are kept")
+        call e%delete(doc_place_at(e, p, 3), doc_place_at(e, p, 6), st)
+        call check(st%ok() .and. doc_para_text(e, p) == "  a  c1" .and. e%n_notes == 1, &
+            "a deletion across a span keeps the footnote")
+        call e%split(doc_place_at(e, p, 3), st)
+        call check(st%ok() .and. size(e%body) == n + 1 .and. doc_para_text(e, p) == "  a" .and. &
+            doc_para_text(e, e%blocks(e%body(3))%index) == "  c1", "a paragraph split")
+        call e%delete(doc_place_at(e, p, 3), doc_place_at(e, e%blocks(e%body(3))%index, 0), st)
+        call check(st%ok() .and. size(e%body) == n .and. doc_para_text(e, p) == "  a  c1", &
+            "two paragraphs joined")
+        r = e%blocks(e%body(3))%index
+        call e%split(doc_place_at(e, r, 2), st)
+        call check(st%ok() .and. size(e%body) == n + 1 .and. doc_para_text(e, r) == "it" .and. &
+            e%paras(e%blocks(e%body(4))%index)%label == e%paras(r)%label, "Enter in a list item makes another item")
+        call e%delete(doc_place_at(e, r, 2), edit_place_t(e%blocks(e%body(4))%index, 0, 0), st)
+        call check(st%ok() .and. size(e%body) == n .and. doc_para_text(e, r) == "item", "two list items joined")
+        call e%format(doc_place_at(e, p, 0), doc_place_at(e, p, 5), PROP_BOLD, "on", st)
+        r = e%paras(p)%first_run
+        call check(st%ok() .and. e%runs(r)%rp%bold == 1 .and. doc_para_text(e, p) == "  a  c1", "bold text")
+        call e%format(doc_place_at(e, p, 0), doc_place_at(e, p, 3), PROP_BOLD, "on", st)
+        call e%part_text(1, name, text)
+        call check(count_of(text, 'style:family="text"') == 2, "an automatic style used again")
+        call e%para_prop(p, PARA_ALIGN, "center", st)
+        call e%para_prop(p, PARA_INDENT_LEFT, "36", st)
+        call check(st%ok() .and. e%paras(p)%pp%align == ALIGN_CENTER .and. e%paras(p)%pp%ind_left == 720, &
+            "paragraph properties kept in one automatic style")
+        call e%para_style(p, "heading", st)
+        call check(st%ok() .and. trim(e%paras(p)%pp%style) /= "Standard" .and. e%paras(p)%pp%align == ALIGN_CENTER &
+            .and. e%paras(p)%pp%space_before == 240, "a style under the paragraph's own formatting")
+        call e%save(dir // "/edited.odt", st)
+        call odt_open_file(dir // "/edited.odt", back, st)
+        call check(st%ok() .and. doc_diff(e, back) == "", "the saved file reads as edited")
+        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        if (n == 0) then
+            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt edited.odt " // &
+                "> /dev/null 2>&1 && grep -q 'a  c1' edited.txt", exitstat=n)
+            call check(n == 0, "LibreOffice opens the edited file and reads its text")
+            n = size(e%body)
+        end if
+        call e%restore("content.xml", text, st)
+        call check(st%ok() .and. doc_para_text(e, p) == "  a  c1" .and. e%paras(p)%pp%align /= ALIGN_CENTER, &
+            "undo by an earlier part")
+        call e%insert(edit_place_t(p, 0, 0), "x", st, author="Tester")
+        call check(.not. st%ok(), "tracked changes are refused for now")
+    end subroutine check_editing
+
+    integer function count_of(s, what) result(n)
+        character(*), intent(in) :: s, what
+        integer :: k, j
+        n = 0
+        k = 1
+        do
+            j = index(s(k:), what)
+            if (j == 0) return
+            n = n + 1
+            k = k + j + len(what) - 1
+        end do
+    end function count_of
 
     subroutine check(ok, what)
         logical, intent(in) :: ok
