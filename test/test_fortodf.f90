@@ -118,10 +118,30 @@ contains
             '</table:table-cell><table:table-cell office:value-type="float" office:value="1.5">' // &
             '<text:p>1,50</text:p></table:table-cell></table:table-row><table:table-row>' // &
             '<table:table-cell table:number-columns-spanned="2" office:value-type="string"><text:p>wide' // &
-            '</text:p></table:table-cell><table:covered-table-cell/></table:table-row>' // &
+            '</text:p></table:table-cell><table:covered-table-cell/><table:table-cell><draw:frame ' // &
+            'svg:x="1cm" svg:y="0cm" svg:width="8cm" svg:height="5cm" xmlns:draw="urn:oasis:names:tc:' // &
+            'opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><draw:object ' // &
+            'xlink:href="./Object 1"/></draw:frame></table:table-cell></table:table-row>' // &
             '<table:table-row table:number-rows-repeated="1048573"><table:table-cell ' // &
             'table:number-columns-repeated="1024"/></table:table-row></table:table>' // &
             '</office:spreadsheet></office:body></office:document-content>'))
+        call zip_add(z, "Object 1/content.xml", str_to_bytes('<office:document-content ' // NS // &
+            ' xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0" xmlns:draw="urn:oasis:names:tc:' // &
+            'opendocument:xmlns:drawing:1.0"><office:automatic-styles><style:style style:name="ch3" ' // &
+            'style:family="chart"><style:chart-properties chart:vertical="true" chart:stacked="true"/></style:style>' // &
+            '<style:style style:name="ch7" style:family="chart"><style:graphic-properties draw:fill-color="#ff0000"/>' // &
+            '</style:style></office:automatic-styles><office:body><office:chart><chart:chart chart:class=' // &
+            '"chart:bar"><chart:title><text:p>Scores</text:p></chart:title><chart:legend chart:legend-position=' // &
+            '"bottom"/><chart:plot-area chart:style-name="ch3"><chart:axis chart:dimension="x"/><chart:axis ' // &
+            'chart:dimension="y"><chart:grid chart:class="major"/></chart:axis><chart:series chart:style-name=' // &
+            '"ch7"/></chart:plot-area><table:table table:name="local-table"><table:table-header-rows><table:table-row>' // &
+            '<table:table-cell/><table:table-cell office:value-type="string"><text:p>Average</text:p>' // &
+            '</table:table-cell></table:table-row></table:table-header-rows><table:table-rows><table:table-row>' // &
+            '<table:table-cell office:value-type="string"><text:p>Andy</text:p></table:table-cell><table:table-cell ' // &
+            'office:value-type="float" office:value="10"/></table:table-row><table:table-row><table:table-cell ' // &
+            'office:value-type="string"><text:p>Bruce</text:p></table:table-cell><table:table-cell office:value-type=' // &
+            '"float" office:value="20"/></table:table-row></table:table-rows></table:table></chart:chart>' // &
+            '</office:chart></office:body></office:document-content>'))
         call zip_finish(z, bytes)
         call odt_open(bytes, b, st)
         call check(st%ok(), "the spreadsheet opens")
@@ -144,6 +164,23 @@ contains
             call check(all(s%area == [1, 1, 3, 3]), "the print range")
             call check(s%header == "&CA&&&A" .and. s%across .and. abs(s%margins(5) - 56.69) < 0.05 .and. &
                 abs(s%margins(3) - 77.95) < 0.05, "the header, its room and the page order")
+            ! the chart in C3: 2 columns of 3 cm and 1 cm in, 2 rows of 1 cm down
+            call check(size(s%shapes) == 1, "a chart frame in a cell")
+            if (size(s%shapes) == 1) then
+                associate (sh => b%shapes(s%shapes(1)))
+                    call check(sh%kind == SHAPE_CHART .and. sh%image == "Object 1/content.xml" .and. &
+                        abs(sh%x - 7.0 / 2.54 * 72 * 12700) < 3000 .and. abs(sh%y - 2.0 / 2.54 * 72 * 12700) < 3000 &
+                        .and. abs(sh%cx - 8.0 / 2.54 * 72 * 12700) < 3000, "the chart's frame from its cell")
+                    associate (c => b%charts(sh%chart))
+                        call check(c%kind == CHART_BAR .and. c%grouping == GROUP_STACKED .and. c%title == "Scores" &
+                            .and. c%legend == LEGEND_BOTTOM .and. c%val_axis%gridlines, "the chart's type and parts")
+                        call check(size(c%series) == 1 .and. size(c%categories) == 2, "a series over two categories")
+                        if (size(c%series) == 1 .and. size(c%categories) == 2) call check(c%series(1)%name == &
+                            "Average" .and. c%series(1)%values(2) == 20d0 .and. c%categories(1)%s == "Andy" .and. &
+                            c%series(1)%fill == int(z'FF0000'), "the chart's own table and colours")
+                    end associate
+                end associate
+            end if
         end associate
     end subroutine check_sheet
 

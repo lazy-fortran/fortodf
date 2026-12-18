@@ -16,6 +16,7 @@ module fortodf_text
     use fortzip, only: zip_archive_t, zip_open, zip_read, ZIP_OK
     use fortdoc
     use fortodf_units, only: odf_twips, odf_percent, odf_color, odf_is_percent
+    use fortodf_chart, only: odf_chart_read, is_odf_chart
     implicit none
     private
     public :: odt_t, odt_open, odt_open_file
@@ -1589,7 +1590,7 @@ contains
         integer :: row, ncol, maxr, maxc, j
         logical :: zeros
         s%name = attr(d, 1, node, "table:name")
-        allocate (s%cells(64), s%merges(4, 0), col_style(0), cw(0), rh(0), ch(0), rhid(0))
+        allocate (s%cells(64), s%merges(4, 0), col_style(0), cw(0), rh(0), ch(0), rhid(0), s%shapes(0))
         ! LibreOffice's default column width (2.258 cm) and row height (0.452 cm)
         s%default_width = 64.0
         s%default_height = 12.8
@@ -1642,6 +1643,9 @@ contains
                         end do
                     case ("table-row")
                         call read_row(c)
+                    case ("shapes")
+                        ! shapes anchored to the sheet, placed from its origin
+                        call cell_frames(c, 0, 0)
                     end select
                 end if
                 c = d%xml(1)%nodes(c)%next
@@ -1679,6 +1683,8 @@ contains
                 do while (c > 0)
                     if (is(d, 1, c, N_TABLE, "table-cell") .or. is(d, 1, c, N_TABLE, "covered-table-cell")) then
                         cols = max(1, int_attr(attr(d, 1, c, "table:number-columns-repeated")))
+                        ! charts and pictures anchored to the cell
+                        if (d%xml(1)%nodes(c)%first > 0) call cell_frames(c, row, col + 1)
                         if (is(d, 1, c, N_TABLE, "covered-table-cell")) then
                             col = col + cols
                             c = d%xml(1)%nodes(c)%next
@@ -1746,6 +1752,81 @@ contains
                 end do
             end do
         end subroutine read_row
+
+        subroutine cell_frames(cell, row, col)
+            !! The chart and picture frames of a cell (row, col), placed from
+            !! its top left corner, or of the sheet's shapes (0, 0).
+            integer, intent(in) :: cell, row, col
+            integer :: f, o, k
+            real :: x0, y0
+            type(shape_t) :: sh
+            character(len=:), allocatable :: href, text
+            type(chart_t) :: chart
+            type(chart_t), allocatable :: grown(:)
+            type(status_t) :: st2
+            x0 = 0
+            y0 = 0
+            do k = 1, col - 1
+                if (k <= size(cw)) then
+                    x0 = x0 + merge(cw(k), s%default_width, cw(k) > 0)
+                else
+                    x0 = x0 + s%default_width
+                end if
+            end do
+            do k = 1, row - 1
+                if (k <= size(rh)) then
+                    y0 = y0 + merge(rh(k), s%default_height, rh(k) > 0)
+                else
+                    y0 = y0 + s%default_height
+                end if
+            end do
+            f = d%xml(1)%nodes(cell)%first
+            do while (f > 0)
+                if (is(d, 1, f, N_DRAW, "frame")) then
+                    sh = shape_t()
+                    sh%x = nint((x0 + odf_twips(attr(d, 1, f, "svg:x")) / 20.0) * 12700.0, int64)
+                    sh%y = nint((y0 + odf_twips(attr(d, 1, f, "svg:y")) / 20.0) * 12700.0, int64)
+                    sh%cx = nint(odf_twips(attr(d, 1, f, "svg:width")) / 20.0 * 12700.0, int64)
+                    sh%cy = nint(odf_twips(attr(d, 1, f, "svg:height")) / 20.0 * 12700.0, int64)
+                    o = find(d, 1, f, N_DRAW, "object")
+                    if (o > 0) then
+                        href = attr(d, 1, o, "xlink:href")
+                        if (len(href) > 2) then
+                            if (href(1:2) == "./") href = href(3:)
+                        end if
+                        sh%kind = SHAPE_CHART
+                        sh%image = href // "/content.xml"
+                        call part(d, sh%image, text, st2)
+                        if (st2%ok()) then
+                            if (is_odf_chart(text)) then
+                                call odf_chart_read(text, chart, st2)
+                                if (.not. allocated(d%charts)) allocate (d%charts(0))
+                                allocate (grown(size(d%charts) + 1))
+                                grown(1:size(d%charts)) = d%charts
+                                grown(size(grown)) = chart
+                                call move_alloc(grown, d%charts)
+                                sh%chart = size(d%charts)
+                            end if
+                        end if
+                    else
+                        o = find(d, 1, f, N_DRAW, "image")
+                        if (o == 0) then
+                            f = d%xml(1)%nodes(f)%next
+                            cycle
+                        end if
+                        sh%kind = SHAPE_PICTURE
+                        href = attr(d, 1, o, "xlink:href")
+                        if (len(href) > 2) then
+                            if (href(1:2) == "./") href = href(3:)
+                        end if
+                        sh%image = href
+                    end if
+                    k = doc_add_shape(d, sh)
+                    s%shapes = [s%shapes, k]
+                end if
+                f = d%xml(1)%nodes(f)%next
+            end do
+        end subroutine cell_frames
 
         logical function has_content(r)
             !! Whether row r holds a value, text or a formatted cell.
