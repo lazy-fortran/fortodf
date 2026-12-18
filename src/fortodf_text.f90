@@ -415,11 +415,33 @@ contains
                         attr(d, k, c, "style:font-family-generic"))
                 case ("style", "default-style", "list-style", "outline-style", "page-layout", "master-page")
                     call add_style(d, k, c)
+                case ("notes-configuration")
+                    call note_format(d, k, c)
                 end select
             end if
             c = d%xml(k)%nodes(c)%next
         end do
     end subroutine collect
+
+    subroutine note_format(d, k, c)
+        !! A note class's number format, by Word's name for it.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: k, c
+        character(len=16) :: f
+        select case (attr(d, k, c, "style:num-format"))
+        case ("i"); f = "lowerRoman"
+        case ("I"); f = "upperRoman"
+        case ("a"); f = "lowerLetter"
+        case ("A"); f = "upperLetter"
+        case ("1"); f = "decimal"
+        case default; return
+        end select
+        if (attr(d, k, c, "text:note-class") == "endnote") then
+            d%endnote_format = f
+        else
+            d%footnote_format = f
+        end if
+    end subroutine note_format
 
     subroutine add_style(d, k, node)
         type(odt_t), intent(inout) :: d

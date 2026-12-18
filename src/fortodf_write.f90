@@ -713,8 +713,25 @@ contains
         s = '<style:default-style style:family="paragraph"><style:paragraph-properties' // &
             ' style:tab-stop-distance="' // pt(d%default_tab) // '"/><style:text-properties' // &
             text_props(d%default_rp) // '/></style:default-style>' // &
-            '<style:style style:name="Standard" style:family="paragraph"/>'
+            '<style:style style:name="Standard" style:family="paragraph"/>' // &
+            '<text:notes-configuration text:note-class="footnote" style:num-format="' // &
+            odf_format(d%footnote_format) // '" text:start-value="0" text:footnotes-position="page" ' // &
+            'text:start-numbering-at="document"/><text:notes-configuration text:note-class="endnote" ' // &
+            'style:num-format="' // odf_format(d%endnote_format) // '" text:start-value="0"/>'
     end function defaults
+
+    function odf_format(word) result(f)
+        !! A Word number format as ODF's.
+        character(*), intent(in) :: word
+        character(len=:), allocatable :: f
+        select case (trim(word))
+        case ("lowerRoman"); f = "i"
+        case ("upperRoman"); f = "I"
+        case ("lowerLetter"); f = "a"
+        case ("upperLetter"); f = "A"
+        case default; f = "1"
+        end select
+    end function odf_format
 
     function page_layout(d) result(s)
         class(document_t), intent(in) :: d
