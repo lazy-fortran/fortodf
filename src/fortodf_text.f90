@@ -72,6 +72,8 @@ module fortodf_text
         type(ostyle_t), allocatable :: styles(:)
         integer :: n_styles = 0
         character(len=128), allocatable :: face_names(:), face_families(:)
+        ! the text styles of the footnotes' and endnotes' own number marks
+        character(len=128) :: mark_style(2) = ""
         type(counter_t), allocatable :: counters(:)
         integer :: n_lists = 0
         ! tab stops counted from the paragraph's indent (LibreOffice's default)
@@ -514,6 +516,8 @@ contains
         type(odt_t), intent(inout) :: d
         integer, intent(in) :: k, c
         character(len=16) :: f
+        d%mark_style(merge(2, 1, attr(d, k, c, "text:note-class") == "endnote")) = &
+            attr(d, k, c, "text:citation-body-style-name")
         select case (attr(d, k, c, "style:num-format"))
         case ("i"); f = "lowerRoman"
         case ("I"); f = "upperRoman"
@@ -734,6 +738,13 @@ contains
         if (len(v) > 0) rp%font_ea = face(d, v)
         v = attr(d, k, c, "style:font-name-complex")
         if (len(v) > 0) rp%font_cs = face(d, v)
+        v = attr(d, k, c, "style:font-family-asian")
+        if (len(v) > 0) rp%font_ea = unquote(v)
+        v = attr(d, k, c, "style:font-family-complex")
+        if (len(v) > 0) rp%font_cs = unquote(v)
+        ! pair kerning, on or off (Word's sets the size it starts at)
+        v = attr(d, k, c, "style:letter-kerning")
+        if (len(v) > 0) rp%kern = merge(2, 0, v == "true")
         v = attr(d, k, c, "fo:font-weight")
         if (len(v) > 0) rp%bold = merge(1, 0, v == "bold" .or. v == "600" .or. v == "700" .or. v == "800" &
             .or. v == "900")
@@ -1444,11 +1455,13 @@ contains
                     r = doc_add_run(d, RUN_TAB, "", rp)
                     d%runs(r)%part = k
                     d%runs(r)%node = c
+                    d%runs(r)%link = link
                     space = .false.
                 case ("line-break")
                     r = doc_add_run(d, RUN_BREAK, "", rp)
                     d%runs(r)%part = k
                     d%runs(r)%node = c
+                    d%runs(r)%link = link
                     space = .true.
                 case ("page-number")
                     call text_run(d, xml_content(d%xml(k), c), rp, link, k, c)
@@ -1611,8 +1624,9 @@ contains
         !! The notes and text boxes pended since `first`: their blocks.
         type(odt_t), intent(inout) :: d
         integer, intent(in) :: first
-        integer :: j, kind, idx, k, c, body, first_para, last
+        integer :: j, kind, idx, k, c, body, first_para, last, j2
         type(rprops_t) :: crp
+        character(len=:), allocatable :: lead, gap
         integer, allocatable :: blocks(:)
         last = d%n_pending
         do j = first, last
@@ -1629,11 +1643,19 @@ contains
                 d%notes(idx)%blocks = blocks
                 deallocate (blocks)
                 if (first_para > d%n_paras) cycle
-                ! the note's number before its text, as Word's footnoteRef does
+                ! the note's number before its text, as Word's footnoteRef does,
+                ! in its mark style, and a space unless the text starts with one
                 crp = d%paras(first_para)%mark
                 crp%valign = VALIGN_SUPER
+                j2 = style_of(d, "text", trim(d%mark_style(merge(2, 1, d%notes(idx)%endnote))))
+                if (j2 > 0) call span_props(d, j2, crp)
+                lead = doc_para_text(d, first_para)
+                gap = " "
+                if (len(lead) > 0) then
+                    if (lead(1:1) == " " .or. lead(1:1) == achar(9)) gap = ""
+                end if
                 call insert_run(d, first_para, xml_content(d%xml(k), find(d, k, c, N_TEXT, "note-citation")) // &
-                    " ", crp)
+                    gap, crp)
             else
                 allocate (blocks(0))
                 call blocks_of(d, k, c, blocks, 1)

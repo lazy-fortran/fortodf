@@ -18,6 +18,7 @@ module fortodf_write
 
     ! the break before a paragraph
     integer, parameter :: BREAK_NONE = 0, BREAK_PAGE = 1, BREAK_COLUMN = 2
+    character(len=6), parameter :: SIDE(4) = [character(len=6) :: "top", "left", "bottom", "right"]
 
     character(*), parameter :: NS = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' // &
         'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" ' // &
@@ -47,6 +48,8 @@ module fortodf_write
         type(builder_t) :: pictures_manifest
         type(zip_writer_t) :: zip
         integer :: n_tables = 0, n_pictures = 0, n_objects = 0
+        ! a note's own number mark, which OpenDocument shows by itself
+        integer :: skip_run = 0
     end type writer_t
 
 contains
@@ -251,7 +254,7 @@ contains
             pp%page_break_before = UNSET
         end select
         style = auto_style(w, "paragraph", "P", '<style:paragraph-properties' // para_props(pp) // &
-            '/><style:text-properties' // text_props(d%paras(p)%mark) // '/>')
+            '>' // tab_stops(pp) // '</style:paragraph-properties><style:text-properties' // text_props(d%paras(p)%mark) // '/>')
         tag = "text:p"
         if (d%paras(p)%level >= 0 .and. d%paras(p)%level < 10 .and. .not. labelled(d, p)) tag = "text:h"
         call b%add("<" // tag // ' text:style-name="' // style // '"')
@@ -300,7 +303,7 @@ contains
         character(len=:), allocatable :: style, inner
         type(builder_t) :: note
         associate (x => d%runs(r))
-            if (x%change == CHANGE_DELETE) return
+            if (x%change == CHANGE_DELETE .or. r == w%skip_run) return
             inner = ""
             select case (x%kind)
             case (RUN_TEXT)
@@ -308,7 +311,11 @@ contains
                 if (x%field == "page") inner = "<text:page-number>" // inner // "</text:page-number>"
                 if (x%field == "numpages") inner = "<text:page-count>" // inner // "</text:page-count>"
                 if (x%note > 0 .and. x%note <= d%n_notes) then
-                    if (allocated(d%notes(x%note)%blocks)) call blocks(d, w, d%notes(x%note)%blocks, note)
+                    if (allocated(d%notes(x%note)%blocks)) then
+                        w%skip_run = note_mark(d, x%note, inner)
+                        call blocks(d, w, d%notes(x%note)%blocks, note)
+                        w%skip_run = 0
+                    end if
                     inner = '<text:note text:note-class="' // trim(merge("endnote ", "footnote", &
                         d%notes(x%note)%endnote)) // '"><text:note-citation>' // inner // &
                         '</text:note-citation><text:note-body>' // note%str() // '</text:note-body></text:note>'
@@ -327,9 +334,31 @@ contains
             ! that nothing comes from the paragraph mark's
             style = auto_style(w, "text", "T", '<style:text-properties' // &
                 text_props(merge_r(d%default_rp, x%rp)) // '/>')
-            call b%add('<text:span text:style-name="' // style // '">' // inner // '</text:span>')
+            inner = '<text:span text:style-name="' // style // '">' // inner // '</text:span>'
+            if (allocated(x%link)) then
+                if (len(x%link) > 0) inner = '<text:a xlink:type="simple" xlink:href="' // &
+                    xml_escape(x%link, attribute=.true.) // '">' // inner // '</text:a>'
+            end if
+            call b%add(inner)
         end associate
     end subroutine run
+
+    integer function note_mark(d, n, cite) result(r)
+        !! The run that begins note n with its citation `cite`, or 0.
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: n
+        character(*), intent(in) :: cite
+        integer :: blk
+        r = 0
+        if (size(d%notes(n)%blocks) == 0) return
+        blk = d%notes(n)%blocks(1)
+        if (d%blocks(blk)%kind /= BLOCK_PARA) return
+        associate (p => d%paras(d%blocks(blk)%index))
+            if (p%n_runs == 0) return
+            if (d%runs(p%first_run)%kind /= RUN_TEXT .or. .not. allocated(d%runs(p%first_run)%text)) return
+            if (len_trim(cite) > 0 .and. trim(adjustl(d%runs(p%first_run)%text)) == trim(cite)) r = p%first_run
+        end associate
+    end function note_mark
 
     function formula(d, w, r) result(s)
         !! An equation as an embedded formula object (MathML), in the line.
@@ -447,7 +476,14 @@ contains
                 end do
             end if
             do r = 1, size(x%rows)
-                call b%add('<table:table-row>')
+                if (x%rows(r)%height > 0) then
+                    style = auto_style(w, "table-row", "R", '<style:table-row-properties style:' // &
+                        trim(merge("row-height    ", "min-row-height", x%rows(r)%exact)) // '="' // &
+                        pt(x%rows(r)%height) // '"/>')
+                    call b%add('<table:table-row table:style-name="' // style // '">')
+                else
+                    call b%add('<table:table-row>')
+                end if
                 do c = 1, size(x%rows(r)%cells)
                     associate (cell => x%rows(r)%cells(c))
                         if (cell%vmerge == VMERGE_CONTINUE) then
@@ -527,11 +563,27 @@ contains
             a = a // ' style:text-position="0% 100%"'
         end select
         a = a // ' text:display="' // trim(merge("none", "true", on(r%vanish))) // '"'
+        if (len_trim(r%font_ea) > 0) a = a // ' style:font-family-asian="' // &
+            xml_escape(trim(r%font_ea), attribute=.true.) // '"'
+        if (len_trim(r%font_cs) > 0) a = a // ' style:font-family-complex="' // &
+            xml_escape(trim(r%font_cs), attribute=.true.) // '"'
+        if (r%spacing /= UNSET .and. r%spacing /= 0) a = a // ' fo:letter-spacing="' // pt(r%spacing) // '"'
+        if (r%scale /= UNSET .and. r%scale > 0) a = a // ' style:text-scale="' // itoa(r%scale) // '%"'
+        a = a // ' style:letter-kerning="' // trim(merge("true ", "false", r%kern /= UNSET .and. r%kern > 0)) // '"'
+        if (len_trim(r%lang) > 0) then
+            if (index(r%lang, "-") > 1) then
+                a = a // ' fo:language="' // r%lang(:index(r%lang, "-") - 1) // '" fo:country="' // &
+                    trim(r%lang(index(r%lang, "-") + 1:)) // '"'
+            else
+                a = a // ' fo:language="' // trim(r%lang) // '"'
+            end if
+        end if
     end function text_props
 
     function para_props(p) result(a)
         type(pprops_t), intent(in) :: p
         character(len=:), allocatable :: a
+        integer :: e
         a = ' fo:margin-left="' // pt(set(p%ind_left)) // '" fo:margin-right="' // pt(set(p%ind_right)) // &
             '" fo:text-indent="' // pt(set(p%ind_first)) // '" fo:margin-top="' // pt(set(p%space_before)) // &
             '" fo:margin-bottom="' // pt(set(p%space_after)) // '"'
@@ -558,23 +610,67 @@ contains
         else if (on(p%column_break_before)) then
             a = a // ' fo:break-before="column"'
         end if
+        do e = 1, 4
+            if (p%border(e)%style /= UNSET .and. p%border(e)%style /= BORDER_NONE) &
+                a = a // edge(SIDE(e), p%border(e))
+        end do
     end function para_props
+
+    function tab_stops(p) result(a)
+        !! The paragraph's own stops; clearing ones have no OpenDocument form.
+        type(pprops_t), intent(in) :: p
+        character(len=:), allocatable :: a
+        integer :: t
+        a = ""
+        do t = 1, p%n_tabs
+            if (p%tab_kind(t) == TAB_CLEAR .or. p%tab_kind(t) == TAB_BAR) cycle
+            a = a // '<style:tab-stop style:position="' // pt(p%tab_pos(t)) // '"'
+            select case (p%tab_kind(t))
+            case (TAB_CENTER); a = a // ' style:type="center"'
+            case (TAB_RIGHT); a = a // ' style:type="right"'
+            case (TAB_DECIMAL); a = a // ' style:type="char" style:char="."'
+            end select
+            if (p%tab_leader(t) > 0) a = a // ' style:leader-style="solid" style:leader-text="' // &
+                xml_escape(achar(p%tab_leader(t)), attribute=.true.) // '"'
+            a = a // '/>'
+        end do
+        if (len(a) > 0) a = '<style:tab-stops>' // a // '</style:tab-stops>'
+    end function tab_stops
+
+    function edge(name, e) result(a)
+        character(*), intent(in) :: name
+        type(border_t), intent(in) :: e
+        character(len=:), allocatable :: a, kind
+        if (e%style == UNSET .or. e%style == BORDER_NONE) then
+            a = ' fo:border-' // trim(name) // '="none"'
+            return
+        end if
+        select case (e%style)
+        case (BORDER_DOUBLE); kind = "double"
+        case (BORDER_DOTTED); kind = "dotted"
+        case (BORDER_DASHED); kind = "dashed"
+        case default; kind = "solid"
+        end select
+        a = ' fo:border-' // trim(name) // '="' // num(e%size / 8.0) // 'pt ' // kind // ' ' // &
+            hex(max(0, e%color)) // '"'
+    end function edge
 
     function cell_props(tc) result(a)
         type(tcprops_t), intent(in) :: tc
         character(len=:), allocatable :: a
-        character(len=6), parameter :: SIDE(4) = [character(len=6) :: "top", "left", "bottom", "right"]
         integer :: e
         a = ""
         if (tc%fill /= UNSET .and. tc%fill >= 0) a = a // ' fo:background-color="' // hex(tc%fill) // '"'
         do e = 1, 4
-            if (tc%edge(e)%style == UNSET .or. tc%edge(e)%style == BORDER_NONE) then
-                a = a // ' fo:border-' // trim(SIDE(e)) // '="none"'
-            else
-                a = a // ' fo:border-' // trim(SIDE(e)) // '="' // num(tc%edge(e)%size / 8.0) // 'pt ' // &
-                    trim(merge("double", "solid ", tc%edge(e)%style == BORDER_DOUBLE)) // ' ' // &
-                    hex(max(0, tc%edge(e)%color)) // '"'
-            end if
+            a = a // edge(SIDE(e), tc%edge(e))
+        end do
+        select case (tc%valign)
+        case (CELL_CENTER); a = a // ' style:vertical-align="middle"'
+        case (CELL_BOTTOM); a = a // ' style:vertical-align="bottom"'
+        case (CELL_TOP); a = a // ' style:vertical-align="top"'
+        end select
+        do e = 1, 4
+            if (tc%margin(e) /= UNSET) a = a // ' fo:padding-' // trim(SIDE(e)) // '="' // pt(tc%margin(e)) // '"'
         end do
     end function cell_props
 
@@ -771,11 +867,82 @@ contains
             ' style:tab-stop-distance="' // pt(d%default_tab) // '"/><style:text-properties' // &
             text_props(d%default_rp) // '/></style:default-style>' // &
             '<style:style style:name="Standard" style:family="paragraph"/>' // &
+            mark_style(d, .false.) // mark_style(d, .true.) // &
             '<text:notes-configuration text:note-class="footnote" style:num-format="' // &
             odf_format(d%footnote_format) // '" text:start-value="0" text:footnotes-position="page" ' // &
-            'text:start-numbering-at="document"/><text:notes-configuration text:note-class="endnote" ' // &
-            'style:num-format="' // odf_format(d%endnote_format) // '" text:start-value="0"/>'
+            'text:start-numbering-at="document"' // mark_ref(d, .false.) // '/>' // &
+            '<text:notes-configuration text:note-class="endnote" ' // &
+            'style:num-format="' // odf_format(d%endnote_format) // '" text:start-value="0"' // &
+            mark_ref(d, .true.) // '/>'
     end function defaults
+
+    integer function first_mark(d, endnote) result(m)
+        !! The own number mark of the first footnote (or endnote) that has
+        !! one, or 0: its formatting stands for all of its class.
+        class(document_t), intent(in) :: d
+        logical, intent(in) :: endnote
+        integer :: r, n
+        m = 0
+        do r = 1, d%n_runs
+            n = d%runs(r)%note
+            if (n <= 0 .or. n > d%n_notes) cycle
+            if (d%notes(n)%endnote .neqv. endnote) cycle
+            if (.not. allocated(d%notes(n)%blocks) .or. .not. allocated(d%runs(r)%text)) cycle
+            m = note_mark(d, n, d%runs(r)%text)
+            if (m > 0) return
+        end do
+    end function first_mark
+
+    function mark_style(d, endnote) result(s)
+        class(document_t), intent(in) :: d
+        logical, intent(in) :: endnote
+        character(len=:), allocatable :: s
+        integer :: m
+        s = ""
+        m = first_mark(d, endnote)
+        if (m == 0) return
+        ! what the mark has other than its paragraph's mark, which the
+        ! reader starts from in each note
+        s = '<style:style style:name="' // trim(merge("Endnote_20_Mark ", "Footnote_20_Mark", endnote)) // &
+            '" style:family="text"><style:text-properties' // &
+            other_attrs(text_props(merge_r(d%default_rp, d%runs(m)%rp)), &
+            text_props(merge_r(d%default_rp, d%paras(para_of(d, m))%mark))) // '/></style:style>'
+    end function mark_style
+
+    integer function para_of(d, r) result(p)
+        class(document_t), intent(in) :: d
+        integer, intent(in) :: r
+        do p = 1, d%n_paras
+            if (r >= d%paras(p)%first_run .and. r < d%paras(p)%first_run + d%paras(p)%n_runs) return
+        end do
+        p = 0
+    end function para_of
+
+    function other_attrs(a, b) result(s)
+        !! The attributes ` name="value"` of a that b lacks.
+        character(*), intent(in) :: a, b
+        character(len=:), allocatable :: s
+        integer :: k, q
+        s = ""
+        k = 1
+        do while (k < len(a))
+            q = index(a(k:), '="')
+            if (q == 0) exit
+            q = k + q + 1
+            q = q + index(a(q:), '"') - 1
+            if (index(b, a(k:q)) == 0) s = s // a(k:q)
+            k = q + 1
+        end do
+    end function other_attrs
+
+    function mark_ref(d, endnote) result(s)
+        class(document_t), intent(in) :: d
+        logical, intent(in) :: endnote
+        character(len=:), allocatable :: s
+        s = ""
+        if (first_mark(d, endnote) > 0) s = ' text:citation-body-style-name="' // &
+            trim(merge("Endnote_20_Mark ", "Footnote_20_Mark", endnote)) // '"'
+    end function mark_ref
 
     function odf_format(word) result(f)
         !! A Word number format as ODF's.
@@ -792,16 +959,43 @@ contains
 
     function page_layout(d) result(s)
         class(document_t), intent(in) :: d
-        character(len=:), allocatable :: s
+        character(len=:), allocatable :: s, head, foot, columns
         type(section_t) :: sec
+        integer :: top, bottom
         if (allocated(d%sections)) then
             if (size(d%sections) > 0) sec = d%sections(1)
         end if
+        ! a header stands at the page's margin and takes the room down to the
+        ! body as its least height, where Word measures both from the edge
+        top = sec%top
+        bottom = sec%bottom
+        head = ""
+        foot = ""
+        if (has(sec%header_blocks)) then
+            top = min(sec%header, sec%top - 1)
+            head = '<style:header-style><style:header-footer-properties fo:min-height="' // pt(sec%top - top) // &
+                '" fo:margin-bottom="0pt" style:dynamic-spacing="false"/></style:header-style>'
+        end if
+        if (has(sec%footer_blocks)) then
+            bottom = min(sec%footer, sec%bottom - 1)
+            foot = '<style:footer-style><style:header-footer-properties fo:min-height="' // &
+                pt(sec%bottom - bottom) // '" fo:margin-top="0pt" style:dynamic-spacing="false"/></style:footer-style>'
+        end if
+        columns = ""
+        if (sec%columns > 1) columns = '<style:columns fo:column-count="' // itoa(sec%columns) // &
+            '" fo:column-gap="' // pt(sec%column_space) // '"/>'
         s = '<style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="' // &
-            pt(sec%page_w) // '" fo:page-height="' // pt(sec%page_h) // '" fo:margin-top="' // pt(sec%top) // &
-            '" fo:margin-bottom="' // pt(sec%bottom) // '" fo:margin-left="' // pt(sec%left) // &
-            '" fo:margin-right="' // pt(sec%right) // '"/></style:page-layout>'
+            pt(sec%page_w) // '" fo:page-height="' // pt(sec%page_h) // '" fo:margin-top="' // pt(top) // &
+            '" fo:margin-bottom="' // pt(bottom) // '" fo:margin-left="' // pt(sec%left) // &
+            '" fo:margin-right="' // pt(sec%right) // '">' // columns // '</style:page-layout-properties>' // &
+            head // foot // '</style:page-layout>'
     end function page_layout
+
+    logical function has(list)
+        integer, allocatable, intent(in) :: list(:)
+        has = .false.
+        if (allocated(list)) has = size(list) > 0
+    end function has
 
     subroutine new_styles(a, tag)
         type(styles_t), intent(out) :: a
