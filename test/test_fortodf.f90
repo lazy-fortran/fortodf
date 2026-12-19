@@ -257,7 +257,7 @@ contains
         call e%save(dir // "/edited.odt", st)
         call odt_open_file(dir // "/edited.odt", back, st)
         call check(st%ok() .and. doc_diff(e, back) == "", "the saved file reads as edited")
-        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
             call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt edited.odt " // &
                 "> /dev/null 2>&1 && grep -q 'a  c1' edited.txt", exitstat=n)
@@ -311,7 +311,7 @@ contains
         call odt_open_file(dir // "/tracked.odt", back, st)
         call check(st%ok() .and. doc_diff(o, back) == "" .and. count(back%runs(1:back%n_runs)%change /= 0) == &
             count(o%runs(1:o%n_runs)%change /= 0), "the tracked changes saved and read back")
-        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
             call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt tracked.odt " // &
                 "> /dev/null 2>&1 && test -s tracked.txt", exitstat=n)
@@ -376,7 +376,7 @@ contains
         call execute_command_line("cd " // dir // " && unzip -p structure.odt META-INF/manifest.xml | " // &
             "grep -q 'Pictures/added1.png'", exitstat=n)
         call check(n == 0, "the added picture listed in the manifest")
-        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
             call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt structure.odt " // &
                 "> /dev/null 2>&1 && grep -q 'Title' structure.txt", exitstat=n)
@@ -417,7 +417,7 @@ contains
         call odt_open_file(dir // "/written.odt", back, st)
         call check(back%n_notes == 1 .and. back%paras(back%blocks(back%body(3))%index)%label == &
             o%paras(o%blocks(o%body(3))%index)%label, "the footnote and the list label are kept")
-        call execute_command_line("command -v soffice > /dev/null 2>&1", exitstat=n)
+        call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
             call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt written.odt " // &
                 "> /dev/null 2>&1 && grep -q 'wide' written.txt", exitstat=n)
