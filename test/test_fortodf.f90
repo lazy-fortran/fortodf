@@ -338,6 +338,24 @@ contains
             call check(cell_formula(s, 1, 4) == "SUM(B1:B2)" .and. cell_text(s, 1, 4) == "8.5", &
                 "a formula's result shown, the formula kept")
         end associate
+        ! a row inserted above, then a column before A, then both deleted
+        call ods_insert(b, 1, .true., 1, 1, st)
+        call check(st%ok(), "a row inserted")
+        associate (s => b%sheets(1))
+            call check(cell_formula(s, 2, 4) == "SUM(B2:B3)" .and. cell_text(s, 6, 3) == "x < y", &
+                "the cells and the formula's references a row down: " // cell_formula(s, 2, 4))
+        end associate
+        call ods_insert(b, 1, .false., 1, 1, st)
+        associate (s => b%sheets(1))
+            call check(cell_formula(s, 2, 5) == "SUM(C2:C3)" .and. cell_text(s, 6, 4) == "x < y", &
+                "and a column right: " // cell_formula(s, 2, 5))
+        end associate
+        call ods_insert(b, 1, .false., 1, -1, st)
+        call ods_insert(b, 1, .true., 1, -1, st)
+        associate (s => b%sheets(1))
+            call check(cell_formula(s, 1, 4) == "SUM(B1:B2)" .and. cell_text(s, 5, 3) == "x < y" .and. &
+                cell_text(s, 2, 2) == "7", "both deleted again: " // cell_formula(s, 1, 4))
+        end associate
         call b%save("/tmp/fortodf-edited.ods", st)
         call check(st%ok(), "the edited spreadsheet saves")
         call odt_open_file("/tmp/fortodf-edited.ods", b, st)
