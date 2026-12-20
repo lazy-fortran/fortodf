@@ -31,9 +31,10 @@ module fortodf_text
         NS_DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", &
         NS_FO = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0", &
         NS_SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0", &
-        NS_LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"
+        NS_LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0", &
+        NS_PRES = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
     integer, parameter :: N_OFFICE = 1, N_STYLE = 2, N_TEXT = 3, N_TABLE = 4, N_DRAW = 5, NFO = 6, NSVG = 7, &
-        N_LOEXT = 8
+        N_LOEXT = 8, N_PRES = 9
     integer, parameter :: EMU_PER_TWIP = 635
     ! the largest sheet LibreOffice opens
     integer, parameter :: MAX_COLS = 16384, MAX_ROWS = 1048576
@@ -70,7 +71,7 @@ module fortodf_text
         !! content and styles XML.
         type(zip_archive_t) :: zip
         type(xml_doc_t) :: xml(2)            ! 1 content.xml, 2 styles.xml
-        integer :: ns(2, 8) = 0
+        integer :: ns(2, 9) = 0
         type(ostyle_t), allocatable :: styles(:)
         integer :: n_styles = 0
         character(len=128), allocatable :: face_names(:), face_families(:)
@@ -283,6 +284,7 @@ contains
             d%ns(k, NFO) = xml_ns_number(d%xml(k), NS_FO)
             d%ns(k, NSVG) = xml_ns_number(d%xml(k), NS_SVG)
             d%ns(k, N_LOEXT) = xml_ns_number(d%xml(k), NS_LOEXT)
+            d%ns(k, N_PRES) = xml_ns_number(d%xml(k), NS_PRES)
         end do
         call settings(d)
         allocate (d%styles(64), d%face_names(0), d%face_families(0), d%counters(0))
@@ -298,6 +300,10 @@ contains
         office_text = find(d, 1, d%xml(1)%root, N_OFFICE, "body")
         if (find(d, 1, office_text, N_OFFICE, "spreadsheet") > 0) then
             call sheets_of(d, find(d, 1, office_text, N_OFFICE, "spreadsheet"))
+            return
+        end if
+        if (find(d, 1, office_text, N_OFFICE, "presentation") > 0) then
+            call presentation_of(d, find(d, 1, office_text, N_OFFICE, "presentation"))
             return
         end if
         if (office_text > 0) office_text = find(d, 1, office_text, N_OFFICE, "text")
@@ -2592,6 +2598,275 @@ contains
         p%hi = hi
         p%text = text
     end function patch
+
+    subroutine presentation_of(d, node)
+        !! The draw:page elements of office:presentation `node` as slides:
+        !! the master page's own shapes (not its placeholders), then the
+        !! page's frames (text boxes and pictures), shapes, lines and groups,
+        !! each filled, outlined and with its text as its styles say; the
+        !! page's or master's fill as the background; the notes page's text
+        !! as the slide's notes.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: node
+        integer :: pg, mp, n
+        type(slide_t) :: sl
+        type(slide_t), allocatable :: grown(:)
+        allocate (d%slides(0))
+        d%compat = 15
+        call slide_size()
+        pg = d%xml(1)%nodes(node)%first
+        do while (pg > 0)
+            if (is(d, 1, pg, N_DRAW, "page")) then
+                sl = slide_t()
+                allocate (sl%shapes(0), sl%notes(0))
+                mp = master_page(attr(d, 1, pg, "draw:master-page-name"))
+                sl%background = int(z'FFFFFF')
+                if (mp > 0) call page_fill(2, attr(d, 2, mp, "draw:style-name"), sl%background)
+                call page_fill(1, attr(d, 1, pg, "draw:style-name"), sl%background)
+                if (mp > 0) call shapes_in(2, mp, sl%shapes, .true.)
+                call shapes_in(1, pg, sl%shapes, .false.)
+                n = find(d, 1, pg, N_PRES, "notes")
+                if (n > 0) call notes_of(n, sl%notes)
+                allocate (grown(size(d%slides) + 1))
+                grown(1:size(d%slides)) = d%slides
+                grown(size(grown)) = sl
+                call move_alloc(grown, d%slides)
+            end if
+            pg = d%xml(1)%nodes(pg)%next
+        end do
+    contains
+        subroutine slide_size()
+            !! The page size of the first master's page layout.
+            integer :: j, pl
+            do j = 1, d%n_styles
+                if (trim(d%styles(j)%family) /= "page-layout") cycle
+                pl = find(d, d%styles(j)%doc, d%styles(j)%node, N_STYLE, "page-layout-properties")
+                if (pl <= 0) cycle
+                if (len(attr(d, d%styles(j)%doc, pl, "fo:page-width")) == 0) cycle
+                d%slide_w = int(odf_twips(attr(d, d%styles(j)%doc, pl, "fo:page-width")), int64) * EMU_PER_TWIP
+                d%slide_h = int(odf_twips(attr(d, d%styles(j)%doc, pl, "fo:page-height")), int64) * EMU_PER_TWIP
+                return
+            end do
+        end subroutine slide_size
+
+        integer function master_page(name) result(m)
+            !! The style:master-page of that name in styles.xml.
+            character(*), intent(in) :: name
+            integer :: j, ms
+            m = 0
+            ms = find(d, 2, d%xml(2)%root, N_OFFICE, "master-styles")
+            if (ms <= 0) return
+            j = d%xml(2)%nodes(ms)%first
+            do while (j > 0)
+                if (is(d, 2, j, N_STYLE, "master-page")) then
+                    if (attr(d, 2, j, "style:name") == name .or. m == 0) m = j
+                    if (attr(d, 2, j, "style:name") == name) return
+                end if
+                j = d%xml(2)%nodes(j)%next
+            end do
+        end function master_page
+
+        subroutine page_fill(k, name, colour)
+            !! A drawing-page style's solid fill as the background colour.
+            integer, intent(in) :: k
+            character(*), intent(in) :: name
+            integer, intent(inout) :: colour
+            character(len=:), allocatable :: v
+            if (len(name) == 0) return
+            v = gprop(k, "drawing-page", name, "draw:fill")
+            if (v == "solid") colour = odf_color(gprop(k, "drawing-page", name, "draw:fill-color"))
+        end subroutine page_fill
+
+        recursive subroutine shapes_in(k, parent, list, master)
+            !! The shapes in element `parent` of part k, appended to list; a
+            !! master's placeholders left out.
+            integer, intent(in) :: k, parent
+            integer, allocatable, intent(inout) :: list(:)
+            logical, intent(in) :: master
+            integer :: c
+            c = d%xml(k)%nodes(parent)%first
+            do while (c > 0)
+                if (d%xml(k)%nodes(c)%kind == XML_ELEMENT) then
+                    if (is(d, k, c, N_DRAW, "g")) then
+                        call shapes_in(k, c, list, master)
+                    else if (is(d, k, c, N_DRAW, "frame") .or. is(d, k, c, N_DRAW, "custom-shape") .or. &
+                        is(d, k, c, N_DRAW, "rect") .or. is(d, k, c, N_DRAW, "ellipse") .or. &
+                        is(d, k, c, N_DRAW, "line") .or. is(d, k, c, N_DRAW, "connector")) then
+                        if (.not. (master .and. len(attr(d, k, c, "presentation:class")) > 0)) call one_shape(k, c, list)
+                    end if
+                end if
+                c = d%xml(k)%nodes(c)%next
+            end do
+        end subroutine shapes_in
+
+        subroutine one_shape(k, c, list)
+            !! Shape element c of part k as a model shape.
+            integer, intent(in) :: k, c
+            integer, allocatable, intent(inout) :: list(:)
+            type(shape_t) :: sh
+            integer :: img, box, j, b, first_para, q
+            character(len=:), allocatable :: style, family, v, kind
+            type(rprops_t) :: base
+            type(pprops_t) :: pbase
+            integer :: ps
+            sh%x = int(odf_twips(attr(d, k, c, "svg:x")), int64) * EMU_PER_TWIP
+            sh%y = int(odf_twips(attr(d, k, c, "svg:y")), int64) * EMU_PER_TWIP
+            sh%cx = int(odf_twips(attr(d, k, c, "svg:width")), int64) * EMU_PER_TWIP
+            sh%cy = int(odf_twips(attr(d, k, c, "svg:height")), int64) * EMU_PER_TWIP
+            sh%insets = [int(0.25 / 2.54 * 1440, int64) * EMU_PER_TWIP, int(0.125 / 2.54 * 1440, int64) * EMU_PER_TWIP, &
+                int(0.25 / 2.54 * 1440, int64) * EMU_PER_TWIP, int(0.125 / 2.54 * 1440, int64) * EMU_PER_TWIP]
+            sh%kind = SHAPE_RECT
+            sh%fill = -1
+            sh%line = -1
+            ! the style: a placeholder's presentation style, else its graphic one
+            style = attr(d, k, c, "presentation:style-name")
+            family = "presentation"
+            if (len(style) == 0) then
+                style = attr(d, k, c, "draw:style-name")
+                family = "graphic"
+            end if
+            if (is(d, k, c, N_DRAW, "line") .or. is(d, k, c, N_DRAW, "connector")) then
+                sh%kind = SHAPE_LINE
+                sh%x = int(odf_twips(attr(d, k, c, "svg:x1")), int64) * EMU_PER_TWIP
+                sh%y = int(odf_twips(attr(d, k, c, "svg:y1")), int64) * EMU_PER_TWIP
+                sh%cx = int(odf_twips(attr(d, k, c, "svg:x2")), int64) * EMU_PER_TWIP - sh%x
+                sh%cy = int(odf_twips(attr(d, k, c, "svg:y2")), int64) * EMU_PER_TWIP - sh%y
+            end if
+            if (is(d, k, c, N_DRAW, "ellipse")) sh%kind = SHAPE_ELLIPSE
+            if (is(d, k, c, N_DRAW, "custom-shape")) then
+                kind = attr(d, k, find(d, k, c, N_DRAW, "enhanced-geometry"), "draw:type")
+                if (kind == "ellipse" .or. kind == "circle") sh%kind = SHAPE_ELLIPSE
+            end if
+            ! fill and outline: rectangles and shapes are filled unless their
+            ! style says none; frames only when it says so
+            if (len(style) > 0) then
+                v = gprop(k, family, style, "draw:fill")
+                if (v == "solid" .or. (len(v) == 0 .and. .not. is(d, k, c, N_DRAW, "frame") .and. &
+                    sh%kind /= SHAPE_LINE)) then
+                    sh%fill = odf_color(gprop(k, family, style, "draw:fill-color"))
+                    if (len(gprop(k, family, style, "draw:fill-color")) == 0) sh%fill = int(z'729FCF')
+                end if
+                v = gprop(k, family, style, "draw:stroke")
+                if (v == "solid" .or. v == "dash" .or. (len(v) == 0 .and. .not. is(d, k, c, N_DRAW, "frame"))) then
+                    sh%line = odf_color(gprop(k, family, style, "svg:stroke-color"))
+                    if (len(gprop(k, family, style, "svg:stroke-color")) == 0) sh%line = int(z'3465A4')
+                    sh%line_w = max(9525_int64, int(odf_twips(gprop(k, family, style, "svg:stroke-width")), int64) * &
+                        EMU_PER_TWIP)
+                end if
+                select case (gprop(k, family, style, "draw:textarea-vertical-align"))
+                case ("middle"); sh%anchor = ANCHOR_MIDDLE
+                case ("bottom"); sh%anchor = ANCHOR_BOTTOM
+                end select
+                if (len(gprop(k, family, style, "fo:padding-left")) > 0) then
+                    sh%insets(1) = int(odf_twips(gprop(k, family, style, "fo:padding-left")), int64) * EMU_PER_TWIP
+                    sh%insets(2) = int(odf_twips(gprop(k, family, style, "fo:padding-top")), int64) * EMU_PER_TWIP
+                    sh%insets(3) = int(odf_twips(gprop(k, family, style, "fo:padding-right")), int64) * EMU_PER_TWIP
+                    sh%insets(4) = int(odf_twips(gprop(k, family, style, "fo:padding-bottom")), int64) * EMU_PER_TWIP
+                end if
+            end if
+            if (attr(d, k, c, "presentation:class") == "title") sh%anchor = ANCHOR_MIDDLE
+            img = find(d, k, c, N_DRAW, "image")
+            box = find(d, k, c, N_DRAW, "text-box")
+            if (img > 0) then
+                sh%kind = SHAPE_PICTURE
+                sh%image = attr(d, k, img, "xlink:href")
+                sh%fill = -1
+                sh%line = -1
+            end if
+            ! the text: of a text box, else of the shape itself
+            allocate (sh%blocks(0))
+            first_para = d%n_paras + 1
+            if (box > 0) then
+                call blocks_of(d, k, box, sh%blocks, 1)
+            else if (sh%kind /= SHAPE_PICTURE) then
+                call blocks_of(d, k, c, sh%blocks, 1)
+            end if
+            ! the placeholder's or shape's text properties under the text's own
+            if (len(style) > 0) then
+                ps = style_of(d, family, style)
+                if (ps > 0) then
+                    call resolve(d, ps)
+                    base = d%styles(ps)%rp
+                    pbase = d%styles(ps)%pp
+                    ! the style counts where the text's own properties are
+                    ! still the document's defaults
+                    do q = first_para, d%n_paras
+                        d%paras(q)%pp = merge_p(pbase, d%paras(q)%pp)
+                        call over_defaults(d%paras(q)%mark, base)
+                        do j = d%paras(q)%first_run, d%paras(q)%first_run + d%paras(q)%n_runs - 1
+                            call over_defaults(d%runs(j)%rp, base)
+                        end do
+                    end do
+                end if
+            end if
+            if (attr(d, k, c, "presentation:placeholder") == "true") then
+                if (size(sh%blocks) == 0) return
+            end if
+            if (sh%fill < 0 .and. sh%line < 0 .and. sh%kind /= SHAPE_PICTURE .and. size(sh%blocks) == 0) return
+            sh%name = attr(d, k, c, "draw:name")
+            b = doc_add_shape(d, sh)
+            list = [list, b]
+        end subroutine one_shape
+
+        subroutine over_defaults(rp, base)
+            !! rp with base's properties where rp has the default's or none.
+            type(rprops_t), intent(inout) :: rp
+            type(rprops_t), intent(in) :: base
+            if (base%size /= UNSET .and. (rp%size == UNSET .or. rp%size == d%default_rp%size)) rp%size = base%size
+            if (base%color /= UNSET .and. (rp%color == UNSET .or. rp%color == d%default_rp%color)) rp%color = base%color
+            if (base%bold /= UNSET .and. (rp%bold == UNSET .or. rp%bold == d%default_rp%bold)) rp%bold = base%bold
+            if (base%italic /= UNSET .and. (rp%italic == UNSET .or. rp%italic == d%default_rp%italic)) &
+                rp%italic = base%italic
+            if (len_trim(base%font) > 0 .and. (len_trim(rp%font) == 0 .or. rp%font == d%default_rp%font)) &
+                rp%font = base%font
+        end subroutine over_defaults
+
+        subroutine notes_of(n, list)
+            !! The text of the notes page's notes frame.
+            integer, intent(in) :: n
+            integer, allocatable, intent(inout) :: list(:)
+            integer :: c, box
+            c = d%xml(1)%nodes(n)%first
+            do while (c > 0)
+                if (is(d, 1, c, N_DRAW, "frame")) then
+                    if (attr(d, 1, c, "presentation:class") == "notes") then
+                        box = find(d, 1, c, N_DRAW, "text-box")
+                        if (box > 0) call blocks_of(d, 1, box, list, 1)
+                    end if
+                end if
+                c = d%xml(1)%nodes(c)%next
+            end do
+        end subroutine notes_of
+
+        recursive function gprop(k, family, name, prop) result(v)
+            !! Graphic or drawing-page property `prop` of style `name` of
+            !! `family`, through its parents.
+            integer, intent(in) :: k
+            character(*), intent(in) :: family, name, prop
+            character(len=:), allocatable :: v
+            integer :: j, e, depth
+            character(len=128) :: cur
+            v = ""
+            cur = name
+            do depth = 1, 12
+                j = style_of(d, family, trim(cur))
+                if (j <= 0) return
+                associate (st => d%styles(j))
+                    e = d%xml(st%doc)%nodes(st%node)%first
+                    do while (e > 0)
+                        if (is(d, st%doc, e, N_STYLE, "graphic-properties") .or. &
+                            is(d, st%doc, e, N_STYLE, "drawing-page-properties")) then
+                            v = attr(d, st%doc, e, prop)
+                            if (len(v) > 0) return
+                        end if
+                        e = d%xml(st%doc)%nodes(e)%next
+                    end do
+                    if (len_trim(st%parent) == 0) return
+                    cur = st%parent
+                end associate
+            end do
+        end function gprop
+    end subroutine presentation_of
 
     subroutine sheets_of(d, node)
         !! The tables of office:spreadsheet `node` as the model's sheets.
