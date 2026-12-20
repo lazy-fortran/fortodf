@@ -330,7 +330,13 @@ contains
             call check(cell_text(s, 1, 2) == "1,50" .and. cell_text(s, 2, 2) == "7" .and. &
                 cell_text(s, 2, 1) == "a b", "the row split: its twin keeps 1,50, it holds 7 beside its old text")
             call check(cell_text(s, 5, 3) == "x < y", "a text below the old rows")
-            call check(cell_formula(s, 1, 4) == "of:=SUM([.B1:.B2])", "a formula in OpenFormula")
+            call check(cell_formula(s, 1, 4) == "SUM(B1:B2)", "a formula, read back in the A1 style")
+        end associate
+        ! the formula's calculated result stored with it
+        call ods_set_cell(b, 1, 1, 4, "=SUM(B1:B2)", st, CELL_NUMBER, 8.5d0, "")
+        associate (s => b%sheets(1))
+            call check(cell_formula(s, 1, 4) == "SUM(B1:B2)" .and. cell_text(s, 1, 4) == "8.5", &
+                "a formula's result shown, the formula kept")
         end associate
         call b%save("/tmp/fortodf-edited.ods", st)
         call check(st%ok(), "the edited spreadsheet saves")

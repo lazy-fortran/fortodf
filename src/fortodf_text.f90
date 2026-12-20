@@ -2320,7 +2320,7 @@ contains
 
     ! --- spreadsheets --------------------------------------------------------
 
-    subroutine ods_set_cell(d, sheet, row, col, text, st)
+    subroutine ods_set_cell(d, sheet, row, col, text, st, result_kind, result_num, result_text)
         !! Cell (row, col) of table number `sheet` set to `text`: a number
         !! when it reads as one, a formula when it starts with "=" (its A1
         !! references and commas turned into OpenFormula's [.A1] and
@@ -2330,6 +2330,11 @@ contains
         integer, intent(in) :: sheet, row, col
         character(*), intent(in) :: text
         type(status_t), intent(out) :: st
+        ! a formula's calculated result, stored as the cell's value: its
+        ! CELL_* kind, number (1 for true) and text (an error's code)
+        integer, intent(in), optional :: result_kind
+        real(8), intent(in), optional :: result_num
+        character(*), intent(in), optional :: result_text
         integer :: sp, t, n, r, at, rep, last, k
         integer, allocatable :: rows(:)
         character(len=:), allocatable :: x, ref
@@ -2473,7 +2478,7 @@ contains
             read (text, *, iostat=ios) v
             if (text(1:1) == "=") then
                 c = '<table:table-cell' // sty // ' table:formula="of:=' // xml_escape(open_formula(text(2:))) // &
-                    '"/>'
+                    '"' // result_xml()
             else if (ios == 0 .and. verify(trim(adjustl(text)), "0123456789.+-eE") == 0) then
                 c = '<table:table-cell' // sty // ' office:value-type="float" office:value="' // &
                     trim(adjustl(text)) // '"><text:p>' // trim(adjustl(text)) // '</text:p></table:table-cell>'
@@ -2482,6 +2487,67 @@ contains
                     '</text:p></table:table-cell>'
             end if
         end function new_cell
+
+        function result_xml() result(c)
+            !! The rest of a formula cell: its result's value and text, or
+            !! none.
+            character(len=:), allocatable :: c, shown
+            c = "/>"
+            if (.not. present(result_kind)) return
+            select case (result_kind)
+            case (CELL_NUMBER)
+                shown = shortest(result_num)
+                c = ' office:value-type="float" office:value="' // shown // '"><text:p>' // shown // &
+                    '</text:p></table:table-cell>'
+            case (CELL_BOOL)
+                shown = merge("TRUE ", "FALSE", result_num /= 0d0)
+                c = ' office:value-type="boolean" office:boolean-value="' // merge("true ", "false", &
+                    result_num /= 0d0) // '"><text:p>' // trim(shown) // '</text:p></table:table-cell>'
+                c = replace_blank(c)
+            case (CELL_STRING)
+                c = ' office:value-type="string" office:string-value="' // xml_escape(result_text) // '"><text:p>' // &
+                    xml_escape(result_text) // '</text:p></table:table-cell>'
+            case (CELL_ERROR)
+                c = '><text:p>' // xml_escape(result_text) // '</text:p></table:table-cell>'
+            end select
+        end function result_xml
+
+        function shortest(x) result(t)
+            !! x with the fewest decimals that read back as x.
+            real(8), intent(in) :: x
+            character(len=:), allocatable :: t
+            character(len=48) :: w
+            real(8) :: y
+            integer :: dg, ios
+            if (x == aint(x) .and. abs(x) < 1d15) then
+                write (w, '(i0)') nint(x, 8)
+                t = trim(w)
+                return
+            end if
+            do dg = 1, 17
+                write (w, '(es0.' // itoa(dg - 1) // 'e3)') x
+                read (w, *, iostat=ios) y
+                if (ios == 0 .and. y == x) exit
+            end do
+            if (abs(x) >= 1d-4 .and. abs(x) < 1d15) then
+                write (w, '(f0.' // itoa(max(0, dg - 1 - floor(log10(abs(x))))) // ')') x
+                t = trim(adjustl(w))
+                if (t(1:1) == ".") t = "0" // t
+                if (t(1:min(2, len(t))) == "-.") t = "-0" // t(2:)
+            else
+                t = trim(adjustl(w))
+            end if
+        end function shortest
+
+        function replace_blank(t) result(u)
+            !! The padding of "true " dropped inside the attribute.
+            character(*), intent(in) :: t
+            character(len=:), allocatable :: u
+            integer :: i
+            u = t
+            i = index(u, 'boolean-value="true "')
+            if (i > 0) u = u(:i + 18) // u(i + 20:)
+        end function replace_blank
     end subroutine ods_set_cell
 
     function with_repeat(el, name, n) result(s)
@@ -2503,6 +2569,71 @@ contains
         a = scan(s(2:), " />") + 1
         s = s(:a - 1) // " " // name // '="' // itoa(n) // '"' // s(a:)
     end function with_repeat
+
+    function excel_formula(f) result(s)
+        !! An OpenFormula (of:=SUM([.A1:.B2];[$Sheet2.C3])) in the A1 style
+        !! of xlsx without its = (SUM(A1:B2,Sheet2!C3)); quoted text kept.
+        character(*), intent(in) :: f
+        character(len=:), allocatable :: s, ref
+        integer :: k, j, dot
+        logical :: quoted
+        s = ""
+        k = 1
+        if (index(f, "of:") == 1) k = 4
+        if (k <= len(f)) then
+            if (f(k:k) == "=") k = k + 1
+        end if
+        quoted = .false.
+        do while (k <= len(f))
+            if (f(k:k) == '"') then
+                quoted = .not. quoted
+                s = s // f(k:k)
+                k = k + 1
+            else if (.not. quoted .and. f(k:k) == "[") then
+                j = index(f(k:), "]")
+                if (j == 0) then
+                    s = s // f(k:)
+                    exit
+                end if
+                ref = f(k + 1:k + j - 2)
+                s = s // a1(ref)
+                k = k + j
+            else if (.not. quoted .and. f(k:k) == ";") then
+                s = s // ","
+                k = k + 1
+            else
+                s = s // f(k:k)
+                k = k + 1
+            end if
+        end do
+    contains
+        function a1(r) result(t)
+            !! .A1, .A1:.B2, $Sheet.A1 or 'My sheet'.A1 as A1, A1:B2, Sheet!A1.
+            character(*), intent(in) :: r
+            character(len=:), allocatable :: t
+            integer :: colon
+            colon = index(r, ":.")
+            if (colon == 0) colon = index(r, ":")
+            if (colon > 0) then
+                t = corner(r(:colon - 1)) // ":" // corner(r(colon + 1:))
+            else
+                t = corner(r)
+            end if
+        end function a1
+
+        function corner(r) result(t)
+            character(*), intent(in) :: r
+            character(len=:), allocatable :: t, sheet
+            dot = index(r, ".", back=.true.)
+            if (dot <= 1) then
+                t = r(dot + 1:)
+                return
+            end if
+            sheet = r(:dot - 1)
+            if (sheet(1:1) == "$") sheet = sheet(2:)
+            t = sheet // "!" // r(dot + 1:)
+        end function corner
+    end function excel_formula
 
     function open_formula(f) result(s)
         !! An A1-style formula in OpenFormula: B3 as [.B3], A1:B2 as [.A1:.B2],
@@ -3604,7 +3735,7 @@ contains
                             cell%col = col
                             cell%style = style
                             cell%text = text
-                            cell%formula = attr(d, 1, c, "table:formula")
+                            cell%formula = excel_formula(attr(d, 1, c, "table:formula"))
                             select case (kind)
                             case ("float", "percentage", "currency")
                                 cell%kind = CELL_NUMBER
@@ -3625,8 +3756,7 @@ contains
                             ! a formula not yet calculated shows itself
                             if (len(text) == 0 .and. len(kind) == 0 .and. len(cell%formula) > 0) then
                                 cell%kind = CELL_STRING
-                                cell%text = cell%formula
-                                if (index(cell%text, "of:") == 1) cell%text = cell%text(4:)
+                                cell%text = "=" // cell%formula
                             end if
                             ! a page style without zero values prints none
                             if (.not. zeros .and. cell%kind == CELL_NUMBER .and. cell%value == 0 .and. &
