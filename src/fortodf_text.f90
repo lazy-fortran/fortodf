@@ -2611,6 +2611,9 @@ contains
         integer :: pg, mp, n
         type(slide_t) :: sl
         type(slide_t), allocatable :: grown(:)
+        ! each shape's element in content.xml (0 for a master's)
+        integer, allocatable :: source(:)
+        allocate (source(0))
         allocate (d%slides(0))
         d%compat = 15
         call slide_size()
@@ -2627,6 +2630,8 @@ contains
                 call shapes_in(1, pg, sl%shapes, .false.)
                 n = find(d, 1, pg, N_PRES, "notes")
                 if (n > 0) call notes_of(n, sl%notes)
+                call transition_of(pg, sl)
+                call effects_of(pg, sl)
                 allocate (grown(size(d%slides) + 1))
                 grown(1:size(d%slides)) = d%slides
                 grown(size(grown)) = sl
@@ -2812,7 +2817,506 @@ contains
             sh%name = attr(d, k, c, "draw:name")
             b = doc_add_shape(d, sh)
             list = [list, b]
+            if (size(source) < b) source = [source, [(0, j = size(source) + 1, b)]]
+            if (k == 1) source(b) = c
         end subroutine one_shape
+
+        subroutine transition_of(pg, sl)
+            !! How page pg comes on (its style's smil:type and subtype as
+            !! the matching PresentationML transition), in how long, and
+            !! after how long it goes on by itself.
+            integer, intent(in) :: pg
+            type(slide_t), intent(inout) :: sl
+            character(len=:), allocatable :: style, kind, sub, speed
+            logical :: back
+            integer :: t
+            style = attr(d, 1, pg, "draw:style-name")
+            if (len(style) == 0) return
+            if (gprop(1, "drawing-page", style, "presentation:transition-type") == "automatic") &
+                sl%advance_ms = nint(1000 * iso_seconds(gprop(1, "drawing-page", style, "presentation:duration")))
+            kind = gprop(1, "drawing-page", style, "smil:type")
+            if (len(kind) == 0) return
+            sub = gprop(1, "drawing-page", style, "smil:subtype")
+            back = gprop(1, "drawing-page", style, "smil:direction") == "reverse"
+            select case (kind)
+            case ("fade")
+                sl%transition = "fade"
+                sl%through_black = sub == "fadeOverColor" .or. sub == "fadeToColor" .or. sub == "fadeFromColor"
+            case ("pushWipe", "slideWipe")
+                sl%transition = merge("push ", "cover", kind == "pushWipe")
+                if (kind == "slideWipe" .and. back) sl%transition = "pull"
+                sl%transition_dir = side(sub)
+            case ("barWipe")
+                sl%transition = "wipe"
+                sl%transition_dir = merge("r", "d", sub == "leftToRight")
+                if (back) sl%transition_dir = merge("l", "u", sub == "leftToRight")
+            case ("barnDoorWipe")
+                sl%transition = "split"
+                sl%transition_dir = merge("vert", "horz", sub == "vertical") // merge("-in ", "-out", back)
+            case ("blindsWipe")
+                sl%transition = "blinds"
+                sl%transition_dir = merge("vert", "horz", sub == "vertical")
+            case ("irisWipe", "ellipseWipe")
+                sl%transition = "circle"
+            case ("checkerBoardWipe")
+                sl%transition = "checker"
+            case ("randomBarWipe")
+                sl%transition = "randomBar"
+            case ("dissolve")
+                sl%transition = "dissolve"
+            case ("zoom")
+                sl%transition = "zoom"
+            case default
+                sl%transition = "fade"
+            end select
+            speed = gprop(1, "drawing-page", style, "presentation:transition-speed")
+            sl%transition_ms = 750
+            if (speed == "slow") sl%transition_ms = 1000
+            if (speed == "fast") sl%transition_ms = 500
+            ! the duration LibreOffice writes on the page's own filter
+            t = timing_root(pg)
+            if (t > 0) then
+                t = child_named(t, "transitionFilter")
+                if (t > 0) then
+                    if (len(attr(d, 1, t, "smil:dur")) > 0) sl%transition_ms = nint(1000 * seconds(attr(d, 1, t, "smil:dur")))
+                end if
+            end if
+        end subroutine transition_of
+
+        function side(sub) result(dir)
+            !! The direction a page moves for a smil subtype (fromRight: left).
+            character(*), intent(in) :: sub
+            character(len=:), allocatable :: dir
+            select case (sub)
+            case ("fromLeft"); dir = "r"
+            case ("fromTop"); dir = "d"
+            case ("fromBottom"); dir = "u"
+            case ("fromTopLeft"); dir = "rd"
+            case ("fromTopRight"); dir = "ld"
+            case ("fromBottomLeft"); dir = "ru"
+            case ("fromBottomRight"); dir = "lu"
+            case default; dir = "l"
+            end select
+        end function side
+
+        integer function timing_root(pg) result(t)
+            !! The anim:par of page pg that roots its timing, 0 for none.
+            integer, intent(in) :: pg
+            t = d%xml(1)%nodes(pg)%first
+            do while (t > 0)
+                if (d%xml(1)%nodes(t)%kind == XML_ELEMENT) then
+                    if (xml_local(d%xml(1), t) == "par" .and. &
+                        attr(d, 1, t, "presentation:node-type") == "timing-root") return
+                end if
+                t = d%xml(1)%nodes(t)%next
+            end do
+        end function timing_root
+
+        integer function child_named(e, local) result(c)
+            !! The first child element of e with that local name.
+            integer, intent(in) :: e
+            character(*), intent(in) :: local
+            c = d%xml(1)%nodes(e)%first
+            do while (c > 0)
+                if (d%xml(1)%nodes(c)%kind == XML_ELEMENT) then
+                    if (xml_local(d%xml(1), c) == local) return
+                end if
+                c = d%xml(1)%nodes(c)%next
+            end do
+        end function child_named
+
+        integer function subtree_end(x) result(e)
+            !! The last node of element x's subtree in content.xml.
+            integer, intent(in) :: x
+            integer :: y
+            y = x
+            do while (y > 0)
+                if (d%xml(1)%nodes(y)%next > 0) then
+                    e = d%xml(1)%nodes(y)%next - 1
+                    return
+                end if
+                y = d%xml(1)%nodes(y)%parent
+            end do
+            e = size(d%xml(1)%nodes)
+        end function subtree_end
+
+        subroutine effects_of(pg, sl)
+            !! The effects of page pg's main sequence: each group a click
+            !! starts is a step, a group without a click follows the effects
+            !! before it; each effect with its start and what it changes.
+            integer, intent(in) :: pg
+            type(slide_t), intent(inout) :: sl
+            integer :: root, ms, g, e, step, offset, step_end, last
+            logical :: clicked
+            allocate (sl%effects(0))
+            root = timing_root(pg)
+            if (root == 0) return
+            ms = 0
+            do e = root, subtree_end(root)
+                if (d%xml(1)%nodes(e)%kind /= XML_ELEMENT) cycle
+                if (attr(d, 1, e, "presentation:node-type") == "main-sequence") then
+                    ms = e
+                    exit
+                end if
+            end do
+            if (ms == 0) return
+            step = 0
+            step_end = 0
+            g = d%xml(1)%nodes(ms)%first
+            do while (g > 0)
+                if (d%xml(1)%nodes(g)%kind == XML_ELEMENT) then
+                    last = subtree_end(g)
+                    clicked = .false.
+                    do e = g, last
+                        if (d%xml(1)%nodes(e)%kind /= XML_ELEMENT) cycle
+                        if (attr(d, 1, e, "presentation:node-type") == "on-click") clicked = .true.
+                    end do
+                    if (clicked) then
+                        step = step + 1
+                        step_end = 0
+                        offset = 0
+                    else
+                        offset = step_end
+                    end if
+                    do e = g, last
+                        if (d%xml(1)%nodes(e)%kind /= XML_ELEMENT) cycle
+                        if (len(attr(d, 1, e, "presentation:preset-class")) == 0) cycle
+                        call effect(e, g, step, offset, step_end, sl)
+                    end do
+                end if
+                g = d%xml(1)%nodes(g)%next
+            end do
+            sl%steps = max(sl%steps, step)
+        end subroutine effects_of
+
+        subroutine effect(e, g, step, offset, step_end, sl)
+            !! Effect par e of click group g, on click `step`, `offset`
+            !! ms after it, for each shape its target covers; step_end
+            !! the end of the click's effects so far.
+            integer, intent(in) :: e, g, step, offset
+            integer, intent(inout) :: step_end
+            type(slide_t), intent(inout) :: sl
+            type(effect_t) :: fx
+            type(motion_t) :: m
+            integer :: b, up, j, tg, ends
+            character(len=:), allocatable :: target
+            select case (attr(d, 1, e, "presentation:preset-class"))
+            case ("entrance"); fx%class = "entr"
+            case ("exit"); fx%class = "exit"
+            case ("emphasis"); fx%class = "emph"
+            case ("motion-path"); fx%class = "path"
+            case default; return
+            end select
+            fx%step = step
+            fx%start_ms = offset
+            up = e
+            do while (up > 0 .and. up /= g)
+                fx%start_ms = fx%start_ms + nint(1000 * seconds(attr(d, 1, up, "smil:begin")))
+                up = d%xml(1)%nodes(up)%parent
+            end do
+            allocate (fx%motions(0))
+            target = ""
+            do b = e + 1, subtree_end(e)
+                if (d%xml(1)%nodes(b)%kind /= XML_ELEMENT) cycle
+                if (len(target) == 0) target = attr(d, 1, b, "smil:targetElement")
+                if (.not. behaviour(b, m)) cycle
+                call add_motion(fx%motions, m)
+            end do
+            if (len(target) == 0) return
+            ends = fx%start_ms
+            do j = 1, size(fx%motions)
+                if (fx%motions(j)%repeats >= 1000.0) cycle
+                ends = max(ends, fx%start_ms + fx%motions(j)%start_ms + nint(fx%motions(j)%dur_ms * &
+                    fx%motions(j)%repeats * merge(2, 1, fx%motions(j)%reverse)))
+            end do
+            step_end = max(step_end, ends)
+            tg = element_with_id(target)
+            if (tg == 0) return
+            do j = 1, size(source)
+                if (source(j) < tg .or. source(j) > subtree_end(tg)) cycle
+                fx%shape = j
+                call add_effect(sl%effects, fx)
+            end do
+        end subroutine effect
+
+        logical function behaviour(b, m) result(ok)
+            !! Element b as one of an effect's behaviours.
+            integer, intent(in) :: b
+            type(motion_t), intent(out) :: m
+            character(len=:), allocatable :: name, v
+            integer :: k
+            ok = .true.
+            m%start_ms = nint(1000 * seconds(attr(d, 1, b, "smil:begin")))
+            m%dur_ms = nint(1000 * seconds(attr(d, 1, b, "smil:dur")))
+            m%accel = real(number(attr(d, 1, b, "smil:accelerate")))
+            m%decel = real(number(attr(d, 1, b, "smil:decelerate")))
+            m%reverse = attr(d, 1, b, "smil:autoReverse") == "true"
+            v = attr(d, 1, b, "smil:repeatCount")
+            if (v == "indefinite") then
+                m%repeats = 1000.0
+            else if (len(v) > 0) then
+                m%repeats = real(number(v))
+            end if
+            name = attr(d, 1, b, "smil:attributeName")
+            select case (xml_local(d%xml(1), b))
+            case ("set")
+                m%kind = "set"
+                m%attr = attribute(name)
+                m%times = [0.0]
+                m%values = [character(80) :: attr(d, 1, b, "smil:to")]
+                m%formulas = [character(80) :: ""]
+            case ("transitionFilter")
+                m%kind = "filter"
+                m%filter = filter_of(attr(d, 1, b, "smil:type"), attr(d, 1, b, "smil:subtype"), &
+                    attr(d, 1, b, "smil:direction") == "reverse")
+                m%out = attr(d, 1, b, "smil:mode") == "out"
+            case ("animate")
+                m%kind = "anim"
+                m%attr = attribute(name)
+                m%discrete = attr(d, 1, b, "smil:calcMode") == "discrete"
+                m%from = formula(attr(d, 1, b, "smil:from"))
+                m%to = formula(attr(d, 1, b, "smil:to"))
+                m%by = formula(attr(d, 1, b, "smil:by"))
+                allocate (m%times(0), m%values(0), m%formulas(0))
+                v = attr(d, 1, b, "smil:values")
+                if (len(v) > 0) then
+                    call split_list(v, m%values)
+                    do k = 1, size(m%values)
+                        m%values(k) = formula(trim(m%values(k)))
+                    end do
+                    deallocate (m%formulas)
+                    allocate (m%formulas(size(m%values)))
+                    m%formulas = formula(attr(d, 1, b, "anim:formula"))
+                    call keys(attr(d, 1, b, "smil:keyTimes"), size(m%values), m%times)
+                end if
+            case ("animateTransform")
+                v = attr(d, 1, b, "svg:type")
+                if (v == "scale") then
+                    m%kind = "scale"
+                    if (len(attr(d, 1, b, "smil:by")) > 0) m%scale_by = pair(attr(d, 1, b, "smil:by"))
+                    if (len(attr(d, 1, b, "smil:from")) > 0) m%scale_from = pair(attr(d, 1, b, "smil:from"))
+                    if (len(attr(d, 1, b, "smil:to")) > 0) m%scale_to = pair(attr(d, 1, b, "smil:to"))
+                else if (v == "rotate") then
+                    m%kind = "rotate"
+                    m%turn_by = real(number(attr(d, 1, b, "smil:by")))
+                    if (len(attr(d, 1, b, "smil:to")) > 0) m%turn_by = real(number(attr(d, 1, b, "smil:to")))
+                else
+                    ok = .false.
+                end if
+            case ("animateMotion")
+                m%kind = "motion"
+                call motion_points(attr(d, 1, b, "svg:path"), m%path)
+            case ("animateColor")
+                m%kind = "colour"
+            case default
+                ok = .false.
+            end select
+        end function behaviour
+
+        function attribute(name) result(a)
+            !! An ODF animated attribute by PresentationML's name.
+            character(*), intent(in) :: name
+            character(len=:), allocatable :: a
+            select case (name)
+            case ("x"); a = "ppt_x"
+            case ("y"); a = "ppt_y"
+            case ("width"); a = "ppt_w"
+            case ("height"); a = "ppt_h"
+            case ("rotate"); a = "r"
+            case ("opacity"); a = "style.opacity"
+            case ("visibility"); a = "style.visibility"
+            case default; a = name
+            end select
+        end function attribute
+
+        function formula(f) result(r)
+            !! An ODF formula with PresentationML's names (x as #ppt_x, ...).
+            character(*), intent(in) :: f
+            character(len=:), allocatable :: r, word
+            integer :: i, j
+            r = ""
+            i = 1
+            do while (i <= len(f))
+                if (index("abcdefghijklmnopqrstuvwxyz", f(i:i)) > 0 .and. (i == 1 .or. f(max(1, i - 1):max(1, i - 1)) /= "#")) then
+                    j = i
+                    do while (j <= len(f))
+                        if (index("abcdefghijklmnopqrstuvwxyz", f(j:j)) == 0) exit
+                        j = j + 1
+                    end do
+                    word = f(i:j - 1)
+                    select case (word)
+                    case ("x"); r = r // "#ppt_x"
+                    case ("y"); r = r // "#ppt_y"
+                    case ("width"); r = r // "#ppt_w"
+                    case ("height"); r = r // "#ppt_h"
+                    case default; r = r // word
+                    end select
+                    i = j
+                else
+                    r = r // f(i:i)
+                    i = i + 1
+                end if
+            end do
+        end function formula
+
+        function filter_of(kind, sub, back) result(f)
+            !! An ODF transition filter as PresentationML's filter name.
+            character(*), intent(in) :: kind, sub
+            logical, intent(in) :: back
+            character(len=:), allocatable :: f
+            select case (kind)
+            case ("barWipe")
+                if (sub == "leftToRight") then
+                    f = merge("wipe(left) ", "wipe(right)", back)
+                else
+                    f = merge("wipe(up)  ", "wipe(down)", back)
+                end if
+            case ("blindsWipe"); f = merge("blinds(vertical)  ", "blinds(horizontal)", sub == "vertical")
+            case ("barnDoorWipe")
+                f = "barn(" // merge("in ", "out", back) // merge("Vertical  ", "Horizontal", sub == "vertical") // ")"
+            case ("irisWipe")
+                f = merge("diamond(", "box(    ", sub == "diamond") // merge("in ", "out", back) // ")"
+            case ("ellipseWipe"); f = "circle(" // merge("in ", "out", back) // ")"
+            case ("fourBoxWipe"); f = "plus(" // merge("in ", "out", back) // ")"
+            case ("checkerBoardWipe"); f = "checkerboard(across)"
+            case ("randomBarWipe"); f = "randombar(horizontal)"
+            case ("dissolve"); f = "dissolve"
+            case ("clockWipe", "pinWheelWipe"); f = "wheel(1)"
+            case ("fanWipe"); f = "wedge"
+            case ("slideWipe"); f = "slide(" // trim(sub) // ")"
+            case default; f = "fade"
+            end select
+            f = trim(f)
+            do while (index(f, " ") > 0)
+                f = f(:index(f, " ") - 1) // f(index(f, " ") + 1:)
+            end do
+        end function filter_of
+
+        subroutine split_list(text, parts)
+            !! A list separated by semicolons.
+            character(*), intent(in) :: text
+            character(len=80), allocatable, intent(inout) :: parts(:)
+            integer :: a, b
+            deallocate (parts)
+            allocate (parts(0))
+            a = 1
+            do
+                b = index(text(a:), ";")
+                if (b == 0) then
+                    parts = [character(80) :: parts, text(a:)]
+                    return
+                end if
+                parts = [character(80) :: parts, text(a:a + b - 2)]
+                a = a + b
+            end do
+        end subroutine split_list
+
+        subroutine keys(text, n, times)
+            !! smil:keyTimes, or n times spread evenly.
+            character(*), intent(in) :: text
+            integer, intent(in) :: n
+            real, allocatable, intent(inout) :: times(:)
+            character(len=80), allocatable :: parts(:)
+            integer :: k
+            allocate (parts(0))
+            if (len(text) > 0) then
+                call split_list(text, parts)
+                if (size(parts) == n) then
+                    times = [(real(number(trim(parts(k)))), k = 1, n)]
+                    return
+                end if
+            end if
+            times = [(real(k - 1) / real(max(1, n - 1)), k = 1, n)]
+        end subroutine keys
+
+        function pair(text) result(xy)
+            !! "sx,sy" as two numbers.
+            character(*), intent(in) :: text
+            real :: xy(2)
+            integer :: c
+            c = index(text, ",")
+            if (c == 0) then
+                xy = real(number(text))
+            else
+                xy = [real(number(text(:c - 1))), real(number(text(c + 1:)))]
+            end if
+        end function pair
+
+        integer function element_with_id(id) result(e)
+            !! The element of content.xml whose draw:id or xml:id is id.
+            character(*), intent(in) :: id
+            do e = 1, size(d%xml(1)%nodes)
+                if (d%xml(1)%nodes(e)%kind /= XML_ELEMENT) cycle
+                if (attr(d, 1, e, "xml:id") == id .or. attr(d, 1, e, "draw:id") == id) return
+            end do
+            e = 0
+        end function element_with_id
+
+        subroutine add_motion(list, m)
+            type(motion_t), allocatable, intent(inout) :: list(:)
+            type(motion_t), intent(in) :: m
+            type(motion_t), allocatable :: grown(:)
+            integer :: k
+            allocate (grown(size(list) + 1))
+            do k = 1, size(list)
+                grown(k) = list(k)
+            end do
+            grown(size(grown)) = m
+            call move_alloc(grown, list)
+        end subroutine add_motion
+
+        subroutine add_effect(list, fx)
+            type(effect_t), allocatable, intent(inout) :: list(:)
+            type(effect_t), intent(in) :: fx
+            type(effect_t), allocatable :: grown(:)
+            integer :: k
+            allocate (grown(size(list) + 1))
+            do k = 1, size(list)
+                grown(k) = list(k)
+            end do
+            grown(size(grown)) = fx
+            call move_alloc(grown, list)
+        end subroutine add_effect
+
+        double precision function seconds(text) result(t)
+            !! A SMIL clock value (0.5s, 2s, 500ms, 0:01.5) in seconds; 0
+            !! for none, a click (next) or indefinite.
+            character(*), intent(in) :: text
+            t = 0.0d0
+            if (len(text) == 0) return
+            if (index(text, "ms") == len(text) - 1 .and. len(text) > 2) then
+                t = number(text(:len(text) - 2)) / 1000.0d0
+            else if (text(len(text):) == "s") then
+                t = number(text(:len(text) - 1))
+            else if (index(text, ":") > 0) then
+                t = 60.0d0 * number(text(:index(text, ":", back=.true.) - 1)) + &
+                    number(text(index(text, ":", back=.true.) + 1:))
+            else
+                t = number(text)
+            end if
+        end function seconds
+
+        double precision function iso_seconds(text) result(t)
+            !! An ISO duration (PT00H00M05S) in seconds.
+            character(*), intent(in) :: text
+            integer :: h, m, s0
+            t = 0.0d0
+            h = index(text, "H")
+            m = index(text, "M", back=.true.)
+            s0 = index(text, "S", back=.true.)
+            if (h > 3) t = t + 3600.0d0 * number(text(3:h - 1))
+            if (m > 0 .and. m > h) t = t + 60.0d0 * number(text(max(h + 1, 3):m - 1))
+            if (s0 > 0 .and. s0 > max(h, m)) t = t + number(text(max(h, m, 2) + 1:s0 - 1))
+        end function iso_seconds
+
+        double precision function number(text) result(v)
+            character(*), intent(in) :: text
+            integer :: ios
+            v = 0.0d0
+            if (len_trim(text) == 0) return
+            read (text, *, iostat=ios) v
+            if (ios /= 0) v = 0.0d0
+        end function number
 
         subroutine over_defaults(rp, base)
             !! rp with base's properties where rp has the default's or none.
