@@ -2636,10 +2636,16 @@ contains
         end do
     contains
         subroutine slide_size()
-            !! The page size of the first master's page layout.
-            integer :: j, pl
+            !! The page size of the first master's page layout (not of the
+            !! notes or handout pages).
+            integer :: j, pl, m
+            character(len=:), allocatable :: layout
+            m = master_page("")
+            layout = ""
+            if (m > 0) layout = attr(d, 2, m, "style:page-layout-name")
             do j = 1, d%n_styles
                 if (trim(d%styles(j)%family) /= "page-layout") cycle
+                if (len(layout) > 0 .and. trim(d%styles(j)%name) /= layout) cycle
                 pl = find(d, d%styles(j)%doc, d%styles(j)%node, N_STYLE, "page-layout-properties")
                 if (pl <= 0) cycle
                 if (len(attr(d, d%styles(j)%doc, pl, "fo:page-width")) == 0) cycle
