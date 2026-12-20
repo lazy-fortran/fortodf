@@ -120,7 +120,10 @@ contains
             'draw:fill="solid" draw:fill-color="#ff0000"/></style:style></office:automatic-styles><office:body>' // &
             '<office:presentation><draw:page draw:name="One" draw:style-name="dp1" draw:master-page-name=' // &
             '"Default"><draw:rect draw:style-name="gr1" xml:id="id1" ' // &
-            'draw:id="id1" svg:x="2cm" svg:y="2cm" svg:width="4cm" svg:height="3cm"/><anim:par ' // &
+            'draw:id="id1" svg:x="2cm" svg:y="2cm" svg:width="4cm" svg:height="3cm"><office:event-listeners>' // &
+            '<presentation:event-listener script:event-name="dom:click" presentation:action="show" ' // &
+            'xlink:href="#One" xmlns:script="urn:oasis:names:tc:opendocument:xmlns:script:1.0" ' // &
+            'xmlns:xlink="http://www.w3.org/1999/xlink"/></office:event-listeners></draw:rect><anim:par ' // &
             'presentation:node-type="timing-root"><anim:transitionFilter smil:dur="0.5s" smil:type="pushWipe" ' // &
             'smil:subtype="fromRight"/><anim:seq presentation:node-type="main-sequence"><anim:par ' // &
             'smil:begin="next"><anim:par smil:begin="0s"><anim:par smil:begin="0s" presentation:node-type=' // &
@@ -141,6 +144,7 @@ contains
         associate (sl => p%slides(1))
             call check(sl%transition == "push" .and. sl%transition_dir == "l" .and. sl%transition_ms == 500 .and. &
                 sl%advance_ms == 5000, "pushed in from the right in half a second, on after five seconds")
+            call check(p%shapes(sl%shapes(1))%action == "slide:1", "a click on the box shows the page named One")
             call check(sl%steps == 1 .and. size(sl%effects) == 2, "one click of two effects")
             if (size(sl%effects) /= 2) return
             call check(sl%effects(1)%class == "entr" .and. sl%effects(1)%step == 1 .and. &
