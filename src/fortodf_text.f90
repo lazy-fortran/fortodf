@@ -2639,7 +2639,31 @@ contains
             end if
             pg = d%xml(1)%nodes(pg)%next
         end do
+        call resolve_pages()
     contains
+        subroutine resolve_pages()
+            !! Jumps to a page by name as jumps to its slide's number.
+            integer :: j, n, p
+            character(len=:), allocatable :: name
+            do j = 1, d%n_shapes
+                if (index(d%shapes(j)%action, "page:") /= 1) cycle
+                name = trim(d%shapes(j)%action(6:))
+                d%shapes(j)%action = ""
+                n = 0
+                p = d%xml(1)%nodes(node)%first
+                do while (p > 0)
+                    if (is(d, 1, p, N_DRAW, "page")) then
+                        n = n + 1
+                        if (attr(d, 1, p, "draw:name") == name) then
+                            write (d%shapes(j)%action, '("slide:", i0)') n
+                            exit
+                        end if
+                    end if
+                    p = d%xml(1)%nodes(p)%next
+                end do
+            end do
+        end subroutine resolve_pages
+
         subroutine slide_size()
             !! The page size of the first master's page layout (not of the
             !! notes or handout pages).
@@ -2815,11 +2839,48 @@ contains
             end if
             if (sh%fill < 0 .and. sh%line < 0 .and. sh%kind /= SHAPE_PICTURE .and. size(sh%blocks) == 0) return
             sh%name = attr(d, k, c, "draw:name")
+            sh%action = click_of(k, c)
             b = doc_add_shape(d, sh)
             list = [list, b]
             if (size(source) < b) source = [source, [(0, j = size(source) + 1, b)]]
             if (k == 1) source(b) = c
         end subroutine one_shape
+
+        function click_of(k, c) result(action)
+            !! What a click on shape c does in a slide show (its
+            !! presentation:event-listener for dom:click): next, previous,
+            !! first, last, end, page:NAME (resolved to slide:N once all
+            !! pages are read) or url:ADDRESS.
+            integer, intent(in) :: k, c
+            character(len=:), allocatable :: action, href
+            integer :: ls, e
+            action = ""
+            ls = find(d, k, c, N_OFFICE, "event-listeners")
+            if (ls == 0) return
+            e = d%xml(k)%nodes(ls)%first
+            do while (e > 0)
+                if (d%xml(k)%nodes(e)%kind == XML_ELEMENT) then
+                    if (attr(d, k, e, "script:event-name") == "dom:click") then
+                        href = attr(d, k, e, "xlink:href")
+                        select case (attr(d, k, e, "presentation:action"))
+                        case ("next-page"); action = "next"
+                        case ("previous-page"); action = "previous"
+                        case ("first-page"); action = "first"
+                        case ("last-page"); action = "last"
+                        case ("stop"); action = "end"
+                        case ("show")
+                            if (len(href) > 1 .and. href(1:1) == "#") then
+                                action = "page:" // href(2:)
+                            else if (len(href) > 0) then
+                                action = "url:" // href
+                            end if
+                        end select
+                        return
+                    end if
+                end if
+                e = d%xml(k)%nodes(e)%next
+            end do
+        end function click_of
 
         subroutine transition_of(pg, sl)
             !! How page pg comes on (its style's smil:type and subtype as
