@@ -12,7 +12,7 @@ module fortodf_text
     use iso_fortran_env, only: int8, int64
     use fortstd, only: status_t, status_fail, STD_ERR_FORMAT, STD_ERR_IO, read_file, utf8_encode, utf8_next
     use fortstd_xml, only: xml_doc_t, xml_parse, xml_attr, xml_has_attr, xml_local, xml_next, xml_content, &
-        xml_ns_number, xml_is, XML_ELEMENT, XML_TEXT, XML_CDATA
+        xml_ns_number, xml_is, XML_ELEMENT, XML_TEXT, XML_CDATA, xml_patch_t, xml_serialize, xml_escape
     use fortzip, only: zip_archive_t, zip_open, zip_read, ZIP_OK
     use fortdoc
     use fortdoc_edit, only: editable_t, edit_place_t
@@ -22,7 +22,7 @@ module fortodf_text
     use fortdoc_symbol, only: symbol_unicode
     implicit none
     private
-    public :: odt_t, odt_open, odt_open_file
+    public :: odt_t, odt_open, odt_open_file, ods_set_cell
 
     character(*), parameter :: NS_OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0", &
         NS_STYLE = "urn:oasis:names:tc:opendocument:xmlns:style:1.0", &
@@ -2314,6 +2314,285 @@ contains
 
     ! --- spreadsheets --------------------------------------------------------
 
+    subroutine ods_set_cell(d, sheet, row, col, text, st)
+        !! Cell (row, col) of table number `sheet` set to `text`: a number
+        !! when it reads as one, a formula when it starts with "=" (its A1
+        !! references and commas turned into OpenFormula's [.A1] and
+        !! semicolons), else a text; empty text empties it. Runs of repeated
+        !! rows and cells are split around it; the cell keeps its style.
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: sheet, row, col
+        character(*), intent(in) :: text
+        type(status_t), intent(out) :: st
+        integer :: sp, t, n, r, at, rep, last, k
+        integer, allocatable :: rows(:)
+        character(len=:), allocatable :: x, ref
+        type(xml_patch_t) :: p
+        st = status_t()
+        sp = find(d, 1, find(d, 1, d%xml(1)%root, N_OFFICE, "body"), N_OFFICE, "spreadsheet")
+        if (sp <= 0 .or. sheet < 1 .or. row < 1 .or. col < 1) then
+            st = status_fail(STD_ERR_FORMAT, "no such cell")
+            return
+        end if
+        t = d%xml(1)%nodes(sp)%first
+        n = 0
+        do while (t > 0)
+            if (is(d, 1, t, N_TABLE, "table")) then
+                n = n + 1
+                if (n == sheet) exit
+            end if
+            t = d%xml(1)%nodes(t)%next
+        end do
+        if (t <= 0) then
+            st = status_fail(STD_ERR_FORMAT, "no such sheet")
+            return
+        end if
+        allocate (rows(0))
+        call collect_rows(t)
+        ! the row element holding the row
+        at = 0
+        last = 0
+        do k = 1, size(rows)
+            rep = max(1, int_attr(attr(d, 1, rows(k), "table:number-rows-repeated")))
+            if (at + rep >= row) exit
+            at = at + rep
+            last = rows(k)
+        end do
+        if (k <= size(rows)) then
+            r = rows(k)
+            ! the run split around the row: those before, it, those after
+            x = ""
+            if (row - at - 1 > 0) x = x // with_repeat(element(r), "table:number-rows-repeated", row - at - 1)
+            x = x // new_row(element(r))
+            if (at + rep - row > 0) x = x // with_repeat(element(r), "table:number-rows-repeated", at + rep - row)
+            p = patch(d%xml(1)%nodes(r)%open_lo, d%xml(1)%nodes(r)%close_hi, x)
+        else
+            ! below the table's rows: empty ones up to it, then it
+            x = ""
+            if (row - at - 1 > 0) x = '<table:table-row table:number-rows-repeated="' // itoa(row - at - 1) // &
+                '"><table:table-cell/></table:table-row>'
+            x = x // new_row("<table:table-row></table:table-row>")
+            if (last > 0) then
+                p = patch(d%xml(1)%nodes(last)%close_hi + 1, d%xml(1)%nodes(last)%close_hi, x)
+            else
+                p = patch(d%xml(1)%nodes(t)%close_lo, d%xml(1)%nodes(t)%close_lo - 1, x)
+            end if
+        end if
+        call odt_reload(d, xml_serialize(d%xml(1), [p]), d%xml(2)%text, st)
+    contains
+        recursive subroutine collect_rows(e)
+            !! The table's row elements in order, also inside header rows and groups.
+            integer, intent(in) :: e
+            integer :: c
+            c = d%xml(1)%nodes(e)%first
+            do while (c > 0)
+                if (is(d, 1, c, N_TABLE, "table-row")) then
+                    rows = [rows, c]
+                else if (is(d, 1, c, N_TABLE, "table-header-rows") .or. is(d, 1, c, N_TABLE, "table-rows") .or. &
+                    is(d, 1, c, N_TABLE, "table-row-group")) then
+                    call collect_rows(c)
+                end if
+                c = d%xml(1)%nodes(c)%next
+            end do
+        end subroutine collect_rows
+
+        function element(e) result(s)
+            integer, intent(in) :: e
+            character(len=:), allocatable :: s
+            s = d%xml(1)%text(d%xml(1)%nodes(e)%open_lo:d%xml(1)%nodes(e)%close_hi)
+        end function element
+
+        function new_row(old) result(s)
+            !! Row element text `old` (one row) with the cell set.
+            character(*), intent(in) :: old
+            character(len=:), allocatable :: s, body, cells, tag
+            type(xml_doc_t) :: rx
+            type(status_t) :: rst
+            integer :: c, cat, crep, open_end
+            ! the row alone, parsed with the namespaces it needs
+            call xml_parse('<w xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ' // &
+                'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' // &
+                'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">' // old // '</w>', rx, rst)
+            c = rx%nodes(rx%root)%first
+            do while (c > 0)
+                if (rx%nodes(c)%kind == XML_ELEMENT) exit
+                c = rx%nodes(c)%next
+            end do
+            tag = with_repeat(rx%text(rx%nodes(c)%open_lo:rx%nodes(c)%open_hi), "table:number-rows-repeated", 1)
+            if (rx%nodes(c)%close_lo == rx%nodes(c)%open_lo) then
+                ! <table:table-row .../>: opened up
+                open_end = len(tag) - 1
+                if (tag(open_end:open_end) == "/") tag = tag(:open_end - 1) // ">"
+            end if
+            cells = ""
+            cat = 0
+            body = ""
+            c = rx%nodes(c)%first
+            do while (c > 0)
+                if (rx%nodes(c)%kind == XML_ELEMENT) then
+                    body = rx%text(rx%nodes(c)%open_lo:rx%nodes(c)%close_hi)
+                    crep = max(1, int_attr(xml_attr(rx, c, "table:number-columns-repeated")))
+                    if (cat < col .and. cat + crep >= col) then
+                        if (col - cat - 1 > 0) cells = cells // with_repeat(body, "table:number-columns-repeated", &
+                            col - cat - 1)
+                        cells = cells // new_cell(xml_attr(rx, c, "table:style-name"))
+                        if (cat + crep - col > 0) cells = cells // with_repeat(body, "table:number-columns-repeated", &
+                            cat + crep - col)
+                    else
+                        cells = cells // body
+                    end if
+                    cat = cat + crep
+                end if
+                c = rx%nodes(c)%next
+            end do
+            if (cat < col) then
+                if (col - cat - 1 > 0) cells = cells // '<table:table-cell table:number-columns-repeated="' // &
+                    itoa(col - cat - 1) // '"/>'
+                cells = cells // new_cell("")
+            end if
+            s = tag // cells // "</table:table-row>"
+        end function new_row
+
+        function new_cell(style) result(c)
+            character(*), intent(in) :: style
+            character(len=:), allocatable :: c, sty
+            real(8) :: v
+            integer :: ios
+            sty = ""
+            if (len(style) > 0) sty = ' table:style-name="' // style // '"'
+            if (len(text) == 0) then
+                c = "<table:table-cell" // sty // "/>"
+                return
+            end if
+            read (text, *, iostat=ios) v
+            if (text(1:1) == "=") then
+                c = '<table:table-cell' // sty // ' table:formula="of:=' // xml_escape(open_formula(text(2:))) // &
+                    '"/>'
+            else if (ios == 0 .and. verify(trim(adjustl(text)), "0123456789.+-eE") == 0) then
+                c = '<table:table-cell' // sty // ' office:value-type="float" office:value="' // &
+                    trim(adjustl(text)) // '"><text:p>' // trim(adjustl(text)) // '</text:p></table:table-cell>'
+            else
+                c = '<table:table-cell' // sty // ' office:value-type="string"><text:p>' // xml_escape(text) // &
+                    '</text:p></table:table-cell>'
+            end if
+        end function new_cell
+    end subroutine ods_set_cell
+
+    function with_repeat(el, name, n) result(s)
+        !! Element text `el` with its attribute `name` set to n (removed for 1).
+        character(*), intent(in) :: el, name
+        integer, intent(in) :: n
+        character(len=:), allocatable :: s
+        integer :: a, q1, q2, gt
+        s = el
+        a = index(s, " " // name // "=")
+        gt = index(s, ">")
+        if (a > 0 .and. a < gt) then
+            q1 = a + len(name) + 2
+            q2 = q1 + index(s(q1 + 1:), s(q1:q1))
+            s = s(:a - 1) // s(q2 + 1:)
+        end if
+        if (n == 1) return
+        ! after the element's name
+        a = scan(s(2:), " />") + 1
+        s = s(:a - 1) // " " // name // '="' // itoa(n) // '"' // s(a:)
+    end function with_repeat
+
+    function open_formula(f) result(s)
+        !! An A1-style formula in OpenFormula: B3 as [.B3], A1:B2 as [.A1:.B2],
+        !! commas between arguments as semicolons; quoted text unchanged.
+        character(*), intent(in) :: f
+        character(len=:), allocatable :: s, tok
+        integer :: k, j
+        logical :: quoted
+        s = ""
+        k = 1
+        quoted = .false.
+        do while (k <= len(f))
+            if (f(k:k) == '"') then
+                quoted = .not. quoted
+                s = s // f(k:k)
+                k = k + 1
+                cycle
+            end if
+            if (.not. quoted .and. is_ref_start(k)) then
+                j = k
+                do while (j <= len(f))
+                    if (scan(f(j:j), "ABCDEFGHIJKLMNOPQRSTUVWXYZ$") == 0) exit
+                    j = j + 1
+                end do
+                do while (j <= len(f))
+                    if (scan(f(j:j), "0123456789$") == 0) exit
+                    j = j + 1
+                end do
+                tok = f(k:j - 1)
+                if (j <= len(f) - 1) then
+                    if (f(j:j) == ":" .and. is_ref_start(j + 1)) then
+                        k = j + 1
+                        j = k
+                        do while (j <= len(f))
+                            if (scan(f(j:j), "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789$") == 0) exit
+                            j = j + 1
+                        end do
+                        s = s // "[." // tok // ":." // f(k:j - 1) // "]"
+                        k = j
+                        cycle
+                    end if
+                end if
+                s = s // "[." // tok // "]"
+                k = j
+                cycle
+            end if
+            if (.not. quoted .and. f(k:k) == ",") then
+                s = s // ";"
+            else
+                s = s // f(k:k)
+            end if
+            k = k + 1
+        end do
+    contains
+        logical function is_ref_start(i)
+            !! Letters then digits at i, not part of a longer name.
+            integer, intent(in) :: i
+            integer :: m
+            is_ref_start = .false.
+            if (i > len(f)) return
+            if (i > 1) then
+                if (scan(f(i - 1:i - 1), "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.") > 0) return
+            end if
+            m = i
+            if (f(m:m) == "$") m = m + 1
+            if (m > len(f)) return
+            if (scan(f(m:m), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0) return
+            do while (m <= len(f))
+                if (scan(f(m:m), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0) exit
+                m = m + 1
+            end do
+            if (m <= len(f)) then
+                if (f(m:m) == "$") m = m + 1
+            end if
+            if (m > len(f)) return
+            is_ref_start = scan(f(m:m), "0123456789") > 0
+            ! a function name is followed by "("
+        end function is_ref_start
+    end function open_formula
+
+    function itoa(n) result(s)
+        integer, intent(in) :: n
+        character(len=:), allocatable :: s
+        character(len=16) :: t
+        write (t, '(i0)') n
+        s = trim(t)
+    end function itoa
+
+    type(xml_patch_t) function patch(lo, hi, text) result(p)
+        integer, intent(in) :: lo, hi
+        character(*), intent(in) :: text
+        p%lo = lo
+        p%hi = hi
+        p%text = text
+    end function patch
+
     subroutine sheets_of(d, node)
         !! The tables of office:spreadsheet `node` as the model's sheets.
         type(odt_t), intent(inout) :: d
@@ -2459,7 +2738,7 @@ contains
                         call cell_style(d, name, style)
                         kind = attr(d, 1, c, "office:value-type")
                         text = cell_text(d, c)
-                        content = len(kind) > 0 .or. len(text) > 0
+                        content = len(kind) > 0 .or. len(text) > 0 .or. len(attr(d, 1, c, "table:formula")) > 0
                         if (.not. content) then
                             ! formatted empty cells print their fill and borders,
                             ! except runs of over 30 alike (LibreOffice's
@@ -2497,6 +2776,12 @@ contains
                             end select
                             if (len(text) == 0 .and. cell%kind == CELL_NUMBER) &
                                 cell%text = trim(attr(d, 1, c, "office:value"))
+                            ! a formula not yet calculated shows itself
+                            if (len(text) == 0 .and. len(kind) == 0 .and. len(cell%formula) > 0) then
+                                cell%kind = CELL_STRING
+                                cell%text = cell%formula
+                                if (index(cell%text, "of:") == 1) cell%text = cell%text(4:)
+                            end if
                             ! a page style without zero values prints none
                             if (.not. zeros .and. cell%kind == CELL_NUMBER .and. cell%value == 0 .and. &
                                 kind /= "date" .and. kind /= "time") cell%text = ""

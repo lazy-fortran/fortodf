@@ -195,7 +195,47 @@ contains
                 end associate
             end if
         end associate
+        ! edits: the second of two repeated rows split out and set, a cell
+        ! past a run of empty rows, a formula; saved and read back
+        call ods_set_cell(b, 1, 2, 2, "7", st)
+        call check(st%ok(), "a cell in a repeated row set")
+        call ods_set_cell(b, 1, 5, 3, "x < y", st)
+        call ods_set_cell(b, 1, 1, 4, "=SUM(B1:B2)", st)
+        associate (s => b%sheets(1))
+            call check(cell_text(s, 1, 2) == "1,50" .and. cell_text(s, 2, 2) == "7" .and. &
+                cell_text(s, 2, 1) == "a b", "the row split: its twin keeps 1,50, it holds 7 beside its old text")
+            call check(cell_text(s, 5, 3) == "x < y", "a text below the old rows")
+            call check(cell_formula(s, 1, 4) == "of:=SUM([.B1:.B2])", "a formula in OpenFormula")
+        end associate
+        call b%save("/tmp/fortodf-edited.ods", st)
+        call check(st%ok(), "the edited spreadsheet saves")
+        call odt_open_file("/tmp/fortodf-edited.ods", b, st)
+        call check(st%ok(), "and opens again")
+        if (st%ok()) call check(cell_text(b%sheets(1), 5, 3) == "x < y", "with its edits")
     end subroutine check_sheet
+
+    function cell_text(s, row, col) result(t)
+        !! The text of cell (row, col) of sheet s, "" for none.
+        type(sheet_t), intent(in) :: s
+        integer, intent(in) :: row, col
+        character(len=:), allocatable :: t
+        integer :: j
+        t = ""
+        do j = 1, s%n_cells
+            if (s%cells(j)%row == row .and. s%cells(j)%col == col) t = s%cells(j)%text
+        end do
+    end function cell_text
+
+    function cell_formula(s, row, col) result(t)
+        type(sheet_t), intent(in) :: s
+        integer, intent(in) :: row, col
+        character(len=:), allocatable :: t
+        integer :: j
+        t = ""
+        do j = 1, s%n_cells
+            if (s%cells(j)%row == row .and. s%cells(j)%col == col) t = s%cells(j)%formula
+        end do
+    end function cell_formula
 
     subroutine check_editing(original)
         !! Edits through the format-independent interface: the unchanged
