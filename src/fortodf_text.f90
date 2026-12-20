@@ -22,7 +22,7 @@ module fortodf_text
     use fortdoc_symbol, only: symbol_unicode
     implicit none
     private
-    public :: odt_t, odt_open, odt_open_file, ods_set_cell
+    public :: odt_t, odt_open, odt_open_file, ods_set_cell, ods_insert
 
     character(*), parameter :: NS_OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0", &
         NS_STYLE = "urn:oasis:names:tc:opendocument:xmlns:style:1.0", &
@@ -2549,6 +2549,251 @@ contains
             if (i > 0) u = u(:i + 18) // u(i + 20:)
         end function replace_blank
     end subroutine ods_set_cell
+
+    subroutine ods_insert(d, sheet, rows, at, n, st)
+        !! n rows (rows true) or columns inserted before row or column `at`
+        !! of table number `sheet` (n < 0: -n of them deleted from `at`
+        !! on). Runs of repeated rows, columns and cells are split where
+        !! needed; the formulas of every table follow (references into
+        !! deleted cells become #REF!).
+        type(odt_t), intent(inout) :: d
+        integer, intent(in) :: sheet, at, n
+        logical, intent(in) :: rows
+        type(status_t), intent(out) :: st
+        type(xml_patch_t), allocatable :: ps(:)
+        integer :: sp, t, k, e, table
+        character(len=:), allocatable :: target, here, f
+        st = status_t()
+        sp = find(d, 1, find(d, 1, d%xml(1)%root, N_OFFICE, "body"), N_OFFICE, "spreadsheet")
+        if (sp <= 0 .or. sheet < 1 .or. at < 1 .or. n == 0) then
+            st = status_fail(STD_ERR_FORMAT, "no such table, row or column")
+            return
+        end if
+        ! the table, and its name
+        t = d%xml(1)%nodes(sp)%first
+        k = 0
+        table = 0
+        do while (t > 0)
+            if (is(d, 1, t, N_TABLE, "table")) then
+                k = k + 1
+                if (k == sheet) table = t
+            end if
+            t = d%xml(1)%nodes(t)%next
+        end do
+        if (table == 0) then
+            st = status_fail(STD_ERR_FORMAT, "no such table")
+            return
+        end if
+        target = attr(d, 1, table, "table:name")
+        allocate (ps(0))
+        if (rows) then
+            call row_patches()
+        else
+            call column_patches()
+        end if
+        ! the formulas of every table, outside the parts already patched
+        here = ""
+        do e = 1, size(d%xml(1)%nodes)
+            if (d%xml(1)%nodes(e)%kind /= XML_ELEMENT) cycle
+            if (is(d, 1, e, N_TABLE, "table")) here = attr(d, 1, e, "table:name")
+            if (.not. is(d, 1, e, N_TABLE, "table-cell")) cycle
+            f = attr(d, 1, e, "table:formula")
+            if (len(f) == 0) cycle
+            if (inside_patch(e)) cycle
+            ps = [ps, patch(d%xml(1)%nodes(e)%open_lo, d%xml(1)%nodes(e)%open_hi, &
+                formula_tag(e, here))]
+        end do
+        call sort_patches(ps)
+        call odt_reload(d, xml_serialize(d%xml(1), ps), d%xml(2)%text, st)
+    contains
+        function formula_tag(e, here) result(tag)
+            !! Cell e's start tag with its formula moved.
+            integer, intent(in) :: e
+            character(*), intent(in) :: here
+            character(len=:), allocatable :: tag
+            tag = d%xml(1)%text(d%xml(1)%nodes(e)%open_lo:d%xml(1)%nodes(e)%open_hi)
+            tag = with_formula(tag, moved_formula(attr(d, 1, e, "table:formula"), here))
+        end function formula_tag
+
+        function moved_formula(f0, here) result(g)
+            character(*), intent(in) :: f0, here
+            character(len=:), allocatable :: g
+            g = "of:=" // open_formula(shift_formula(excel_formula(f0), here, target, rows, at, n))
+        end function moved_formula
+
+        function with_formula(tag, f0) result(out)
+            !! A start tag with its table:formula attribute set to f0.
+            character(*), intent(in) :: tag, f0
+            character(len=:), allocatable :: out
+            integer :: a, q1, q2
+            a = index(tag, ' table:formula="')
+            if (a == 0) then
+                out = tag
+                return
+            end if
+            q1 = a + len(' table:formula="')
+            q2 = q1 + index(tag(q1:), '"') - 1
+            out = tag(:q1 - 1) // xml_escape(f0) // tag(q2:)
+        end function with_formula
+
+        logical function inside_patch(e)
+            !! Whether node e lies in a part an earlier patch replaces.
+            integer, intent(in) :: e
+            integer :: j
+            inside_patch = .false.
+            do j = 1, size(ps)
+                if (d%xml(1)%nodes(e)%open_lo >= ps(j)%lo .and. d%xml(1)%nodes(e)%open_lo <= ps(j)%hi) then
+                    inside_patch = .true.
+                    return
+                end if
+            end do
+        end function inside_patch
+
+        subroutine row_patches()
+            !! The table's rows: n empty rows before row `at`, or rows at ..
+            !! at - n - 1 left out, runs of repeated rows split around them.
+            integer :: r, first_row, rep, keep_before, keep_after, last
+            character(len=:), allocatable :: el, blank
+            logical :: done
+            blank = '<table:table-row'
+            if (abs(n) > 1) blank = blank // ' table:number-rows-repeated="' // itoa(abs(n)) // '"'
+            blank = blank // '><table:table-cell/></table:table-row>'
+            first_row = 1
+            done = .false.
+            r = d%xml(1)%nodes(table)%first
+            do while (r > 0)
+                if (is(d, 1, r, N_TABLE, "table-row")) then
+                    rep = max(1, int_attr(attr(d, 1, r, "table:number-rows-repeated")))
+                    last = first_row + rep - 1
+                    el = d%xml(1)%text(d%xml(1)%nodes(r)%open_lo:d%xml(1)%nodes(r)%close_hi)
+                    if (n > 0 .and. .not. done .and. at >= first_row .and. at <= last) then
+                        keep_before = at - first_row
+                        if (keep_before == 0) then
+                            ps = [ps, patch(d%xml(1)%nodes(r)%open_lo, d%xml(1)%nodes(r)%open_lo - 1, blank)]
+                        else
+                            ps = [ps, patch(d%xml(1)%nodes(r)%open_lo, d%xml(1)%nodes(r)%close_hi, &
+                                with_repeat(el, "table:number-rows-repeated", keep_before) // blank // &
+                                with_repeat(el, "table:number-rows-repeated", rep - keep_before))]
+                        end if
+                        done = .true.
+                    else if (n < 0 .and. last >= at .and. first_row <= at - n - 1) then
+                        keep_before = max(0, at - first_row)
+                        keep_after = max(0, last - (at - n - 1))
+                        ps = [ps, patch(d%xml(1)%nodes(r)%open_lo, d%xml(1)%nodes(r)%close_hi, &
+                            merge_repeat(el, keep_before) // merge_repeat(el, keep_after))]
+                    end if
+                    first_row = last + 1
+                else if (is(d, 1, r, N_TABLE, "table-header-rows") .or. is(d, 1, r, N_TABLE, "table-row-group")) then
+                    ! rows inside groups count but are left as they are
+                    first_row = first_row + count_rows(r)
+                end if
+                r = d%xml(1)%nodes(r)%next
+            end do
+        end subroutine row_patches
+
+        function merge_repeat(el, count) result(out)
+            !! el repeated count times as one element, or nothing.
+            character(*), intent(in) :: el
+            integer, intent(in) :: count
+            character(len=:), allocatable :: out
+            out = ""
+            if (count > 0) out = with_repeat(el, "table:number-rows-repeated", count)
+        end function merge_repeat
+
+        integer function count_rows(g) result(c)
+            integer, intent(in) :: g
+            integer :: q
+            c = 0
+            q = d%xml(1)%nodes(g)%first
+            do while (q > 0)
+                if (is(d, 1, q, N_TABLE, "table-row")) c = c + max(1, int_attr(attr(d, 1, q, &
+                    "table:number-rows-repeated")))
+                q = d%xml(1)%nodes(q)%next
+            end do
+        end function count_rows
+
+        subroutine column_patches()
+            !! In every row of the table, n empty cells before column `at`,
+            !! or the cells of columns at .. at - n - 1 left out; the column
+            !! definitions likewise.
+            integer :: r
+            r = d%xml(1)%nodes(table)%first
+            do while (r > 0)
+                if (is(d, 1, r, N_TABLE, "table-column")) then
+                    call columns_of_parent(table, "table-column")
+                    exit
+                end if
+                r = d%xml(1)%nodes(r)%next
+            end do
+            r = d%xml(1)%nodes(table)%first
+            do while (r > 0)
+                if (is(d, 1, r, N_TABLE, "table-row")) call columns_of_parent(r, "table-cell")
+                r = d%xml(1)%nodes(r)%next
+            end do
+        end subroutine column_patches
+
+        subroutine columns_of_parent(p, local)
+            !! The children `local` of p (cells of a row, or the table's
+            !! columns) split, added to or cut for the columns.
+            integer, intent(in) :: p
+            character(*), intent(in) :: local
+            integer :: c, first_col, rep, last, keep_before, keep_after
+            character(len=:), allocatable :: el, blank
+            logical :: done
+            blank = '<table:' // local
+            if (abs(n) > 1) blank = blank // ' table:number-columns-repeated="' // itoa(abs(n)) // '"'
+            blank = blank // '/>'
+            first_col = 1
+            done = .false.
+            c = d%xml(1)%nodes(p)%first
+            do while (c > 0)
+                if (is(d, 1, c, N_TABLE, local) .or. (local == "table-cell" .and. &
+                    is(d, 1, c, N_TABLE, "covered-table-cell"))) then
+                    rep = max(1, int_attr(attr(d, 1, c, "table:number-columns-repeated")))
+                    last = first_col + rep - 1
+                    el = d%xml(1)%text(d%xml(1)%nodes(c)%open_lo:d%xml(1)%nodes(c)%close_hi)
+                    if (n > 0 .and. .not. done .and. at >= first_col .and. at <= last) then
+                        keep_before = at - first_col
+                        if (keep_before == 0) then
+                            ps = [ps, patch(d%xml(1)%nodes(c)%open_lo, d%xml(1)%nodes(c)%open_lo - 1, blank)]
+                        else
+                            ps = [ps, patch(d%xml(1)%nodes(c)%open_lo, d%xml(1)%nodes(c)%close_hi, &
+                                with_repeat(el, "table:number-columns-repeated", keep_before) // blank // &
+                                with_repeat(el, "table:number-columns-repeated", rep - keep_before))]
+                        end if
+                        done = .true.
+                    else if (n < 0 .and. last >= at .and. first_col <= at - n - 1) then
+                        keep_before = max(0, at - first_col)
+                        keep_after = max(0, last - (at - n - 1))
+                        el = ""
+                        if (keep_before > 0) el = with_repeat(d%xml(1)%text(d%xml(1)%nodes(c)%open_lo: &
+                            d%xml(1)%nodes(c)%close_hi), "table:number-columns-repeated", keep_before)
+                        if (keep_after > 0) el = el // with_repeat(d%xml(1)%text(d%xml(1)%nodes(c)%open_lo: &
+                            d%xml(1)%nodes(c)%close_hi), "table:number-columns-repeated", keep_after)
+                        ps = [ps, patch(d%xml(1)%nodes(c)%open_lo, d%xml(1)%nodes(c)%close_hi, el)]
+                    end if
+                    first_col = last + 1
+                end if
+                c = d%xml(1)%nodes(c)%next
+            end do
+        end subroutine columns_of_parent
+
+        subroutine sort_patches(list)
+            type(xml_patch_t), intent(inout) :: list(:)
+            type(xml_patch_t) :: tmp
+            integer :: i, j
+            do i = 2, size(list)
+                tmp = list(i)
+                j = i - 1
+                do while (j >= 1)
+                    if (list(j)%lo <= tmp%lo) exit
+                    list(j + 1) = list(j)
+                    j = j - 1
+                end do
+                list(j + 1) = tmp
+            end do
+        end subroutine sort_patches
+    end subroutine ods_insert
 
     function with_repeat(el, name, n) result(s)
         !! Element text `el` with its attribute `name` set to n (removed for 1).
