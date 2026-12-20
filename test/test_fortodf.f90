@@ -90,9 +90,66 @@ program test_fortodf
     call check_merged_cells()
     call check_symbol_and_display()
     call check_sheet()
+    call check_presentation()
     if (failures > 0) error stop 1
     print '(a)', "fortodf: all checks passed"
 contains
+    subroutine check_presentation()
+        !! An Impress file: a 28 by 15.75 cm page, a master with a blue band
+        !! and a title placeholder, and a slide with a title in its 44 pt
+        !! presentation style, a red ellipse with text, a picture and notes.
+        type(zip_writer_t) :: z
+        type(odt_t) :: p
+        integer :: k, title, oval
+        character(*), parameter :: DP = 'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" ' // &
+            'xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" ' // &
+            'xmlns:xlink="http://www.w3.org/1999/xlink"'
+        call zip_add(z, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.presentation"), 0)
+        call zip_add(z, "styles.xml", str_to_bytes('<office:document-styles ' // NS // ' ' // DP // '>' // &
+            '<office:styles><style:style style:name="Default-title" style:family="presentation">' // &
+            '<style:text-properties fo:font-size="44pt"/></style:style><style:style style:name="band" ' // &
+            'style:family="graphic"><style:graphic-properties draw:fill="solid" draw:fill-color="#0000ff" ' // &
+            'draw:stroke="none"/></style:style></office:styles><office:automatic-styles><style:page-layout ' // &
+            'style:name="PM1"><style:page-layout-properties fo:page-width="28cm" fo:page-height="15.75cm"/>' // &
+            '</style:page-layout></office:automatic-styles><office:master-styles><style:master-page ' // &
+            'style:name="Default" style:page-layout-name="PM1"><draw:rect draw:style-name="band" svg:x="0cm" ' // &
+            'svg:y="0cm" svg:width="28cm" svg:height="1cm"/><draw:frame presentation:class="title" ' // &
+            'presentation:style-name="Default-title" svg:x="1cm" svg:y="1cm" svg:width="26cm" svg:height="3cm">' // &
+            '<draw:text-box/></draw:frame></style:master-page></office:master-styles></office:document-styles>'))
+        call zip_add(z, "content.xml", str_to_bytes('<office:document-content ' // NS // ' ' // DP // '>' // &
+            '<office:automatic-styles><style:style style:name="gr1" style:family="graphic"><style:graphic-' // &
+            'properties draw:fill="solid" draw:fill-color="#ff0000" draw:stroke="none" draw:textarea-vertical-' // &
+            'align="middle"/></style:style></office:automatic-styles><office:body><office:presentation>' // &
+            '<draw:page draw:name="One" draw:master-page-name="Default"><draw:frame presentation:class="title" ' // &
+            'presentation:style-name="Default-title" svg:x="1cm" svg:y="1cm" svg:width="26cm" svg:height="3cm">' // &
+            '<draw:text-box><text:p>Hello</text:p></draw:text-box></draw:frame><draw:custom-shape ' // &
+            'draw:style-name="gr1" svg:x="2cm" svg:y="5cm" svg:width="4cm" svg:height="3cm"><text:p>Oval</text:p>' // &
+            '<draw:enhanced-geometry draw:type="ellipse"/></draw:custom-shape><draw:frame svg:x="8cm" svg:y="5cm" ' // &
+            'svg:width="4cm" svg:height="3cm"><draw:image xlink:href="Pictures/a.png"/></draw:frame>' // &
+            '<presentation:notes><draw:frame presentation:class="notes" svg:x="1cm" svg:y="1cm" svg:width="10cm" ' // &
+            'svg:height="5cm"><draw:text-box><text:p>Say it</text:p></draw:text-box></draw:frame>' // &
+            '</presentation:notes></draw:page></office:presentation></office:body></office:document-content>'))
+        call zip_finish(z, bytes)
+        call odt_open(bytes, p, st)
+        call check(st%ok(), "a presentation opens")
+        if (.not. st%ok()) return
+        call check(size(p%slides) == 1 .and. abs(p%slide_w - 28.0 / 2.54 * 914400) < 2000, "one slide of 28 cm")
+        if (size(p%slides) /= 1) return
+        call check(size(p%slides(1)%shapes) == 4, "the master's band, the title, the oval and the picture")
+        if (size(p%slides(1)%shapes) /= 4) return
+        call check(p%shapes(p%slides(1)%shapes(1))%fill == int(z'0000FF'), "the master's blue band behind")
+        title = p%slides(1)%shapes(2)
+        oval = p%slides(1)%shapes(3)
+        k = p%blocks(p%shapes(title)%blocks(1))%index
+        call check(doc_para_text(p, k) == "Hello" .and. p%runs(p%paras(k)%first_run)%rp%size == 88, &
+            "the title in its 44 pt style")
+        call check(p%shapes(oval)%kind == SHAPE_ELLIPSE .and. p%shapes(oval)%fill == int(z'FF0000') .and. &
+            p%shapes(oval)%anchor == ANCHOR_MIDDLE .and. size(p%shapes(oval)%blocks) == 1, "a red oval with its text")
+        call check(p%shapes(p%slides(1)%shapes(4))%kind == SHAPE_PICTURE .and. &
+            p%shapes(p%slides(1)%shapes(4))%image == "Pictures/a.png", "a picture")
+        call check(size(p%slides(1)%notes) == 1, "the notes")
+    end subroutine check_presentation
+
     subroutine check_sheet()
         !! A spreadsheet: a default cell style, a centred bold style, a column
         !! 3 cm wide repeated twice, a row repeated twice, a number with the
