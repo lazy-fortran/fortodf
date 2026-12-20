@@ -110,6 +110,8 @@ contains
             '<style:text-properties fo:font-size="44pt"/></style:style><style:style style:name="band" ' // &
             'style:family="graphic"><style:graphic-properties draw:fill="solid" draw:fill-color="#0000ff" ' // &
             'draw:stroke="none"/></style:style></office:styles><office:automatic-styles><style:page-layout ' // &
+            'style:name="PM0"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm"/>' // &
+            '</style:page-layout><style:page-layout ' // &
             'style:name="PM1"><style:page-layout-properties fo:page-width="28cm" fo:page-height="15.75cm"/>' // &
             '</style:page-layout></office:automatic-styles><office:master-styles><style:master-page ' // &
             'style:name="Default" style:page-layout-name="PM1"><draw:rect draw:style-name="band" svg:x="0cm" ' // &
@@ -133,7 +135,7 @@ contains
         call odt_open(bytes, p, st)
         call check(st%ok(), "a presentation opens")
         if (.not. st%ok()) return
-        call check(size(p%slides) == 1 .and. abs(p%slide_w - 28.0 / 2.54 * 914400) < 2000, "one slide of 28 cm")
+        call check(size(p%slides) == 1 .and. abs(p%slide_w - 28.0 / 2.54 * 914400) < 2000, "one slide of 28 cm, its master's page, not a handout's before it")
         if (size(p%slides) /= 1) return
         call check(size(p%slides(1)%shapes) == 4, "the master's band, the title, the oval and the picture")
         if (size(p%slides(1)%shapes) /= 4) return
