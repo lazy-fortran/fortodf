@@ -91,9 +91,71 @@ program test_fortodf
     call check_symbol_and_display()
     call check_sheet()
     call check_presentation()
+    call check_presentation_show()
     if (failures > 0) error stop 1
     print '(a)', "fortodf: all checks passed"
 contains
+    subroutine check_presentation_show()
+        !! An Impress page pushed in from the right in half a second that
+        !! goes on by itself after five seconds; on a click its box wipes
+        !! in from the bottom, then, without a click, it flies in from the
+        !! left in a second.
+        type(zip_writer_t) :: z
+        type(odt_t) :: p
+        character(*), parameter :: DP = 'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" ' // &
+            'xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" ' // &
+            'xmlns:smil="urn:oasis:names:tc:opendocument:xmlns:smil-compatible:1.0" ' // &
+            'xmlns:anim="urn:oasis:names:tc:opendocument:xmlns:animation:1.0"'
+        call zip_add(z, "mimetype", str_to_bytes("application/vnd.oasis.opendocument.presentation"), 0)
+        call zip_add(z, "styles.xml", str_to_bytes('<office:document-styles ' // NS // ' ' // DP // '>' // &
+            '<office:automatic-styles><style:page-layout style:name="PM1"><style:page-layout-properties ' // &
+            'fo:page-width="28cm" fo:page-height="15.75cm"/></style:page-layout></office:automatic-styles>' // &
+            '<office:master-styles><style:master-page style:name="Default" style:page-layout-name="PM1"/>' // &
+            '</office:master-styles></office:document-styles>'))
+        call zip_add(z, "content.xml", str_to_bytes('<office:document-content ' // NS // ' ' // DP // '>' // &
+            '<office:automatic-styles><style:style style:name="dp1" style:family="drawing-page">' // &
+            '<style:drawing-page-properties presentation:transition-type="automatic" presentation:duration=' // &
+            '"PT00H00M05S" presentation:transition-speed="fast" smil:type="pushWipe" smil:subtype="fromRight"/>' // &
+            '</style:style><style:style style:name="gr1" style:family="graphic"><style:graphic-properties ' // &
+            'draw:fill="solid" draw:fill-color="#ff0000"/></style:style></office:automatic-styles><office:body>' // &
+            '<office:presentation><draw:page draw:name="One" draw:style-name="dp1" draw:master-page-name=' // &
+            '"Default"><draw:rect draw:style-name="gr1" xml:id="id1" ' // &
+            'draw:id="id1" svg:x="2cm" svg:y="2cm" svg:width="4cm" svg:height="3cm"/><anim:par ' // &
+            'presentation:node-type="timing-root"><anim:transitionFilter smil:dur="0.5s" smil:type="pushWipe" ' // &
+            'smil:subtype="fromRight"/><anim:seq presentation:node-type="main-sequence"><anim:par ' // &
+            'smil:begin="next"><anim:par smil:begin="0s"><anim:par smil:begin="0s" presentation:node-type=' // &
+            '"on-click" presentation:preset-class="entrance" presentation:preset-id="ooo-entrance-wipe">' // &
+            '<anim:set smil:begin="0s" smil:dur="0.001s" smil:targetElement="id1" smil:attributeName=' // &
+            '"visibility" smil:to="visible"/><anim:transitionFilter smil:dur="0.5s" smil:targetElement="id1" ' // &
+            'smil:type="barWipe" smil:subtype="topToBottom" smil:direction="reverse"/></anim:par></anim:par>' // &
+            '<anim:par smil:begin="0.5s"><anim:par smil:begin="0s" presentation:node-type="after-previous" ' // &
+            'presentation:preset-class="entrance" presentation:preset-id="ooo-entrance-fly-in"><anim:animate ' // &
+            'smil:dur="1s" smil:decelerate="1" smil:targetElement="id1" smil:attributeName="x" ' // &
+            'smil:values="0-width/2;x" smil:keyTimes="0;1"/></anim:par></anim:par></anim:par></anim:seq>' // &
+            '</anim:par></draw:page></office:presentation></office:body></office:document-content>'))
+        call zip_finish(z, bytes)
+        call odt_open(bytes, p, st)
+        call check(st%ok(), "a presentation with effects opens")
+        if (.not. st%ok()) return
+        if (size(p%slides) /= 1) return
+        associate (sl => p%slides(1))
+            call check(sl%transition == "push" .and. sl%transition_dir == "l" .and. sl%transition_ms == 500 .and. &
+                sl%advance_ms == 5000, "pushed in from the right in half a second, on after five seconds")
+            call check(sl%steps == 1 .and. size(sl%effects) == 2, "one click of two effects")
+            if (size(sl%effects) /= 2) return
+            call check(sl%effects(1)%class == "entr" .and. sl%effects(1)%step == 1 .and. &
+                sl%effects(1)%shape == sl%shapes(1) .and. size(sl%effects(1)%motions) == 2, "the wipe on the click")
+            if (size(sl%effects(1)%motions) == 2) call check(sl%effects(1)%motions(2)%filter == "wipe(up)" .and. &
+                sl%effects(1)%motions(2)%dur_ms == 500, "a wipe from the bottom in half a second")
+            call check(sl%effects(2)%start_ms == 500 .and. size(sl%effects(2)%motions) == 1, &
+                "the fly in after the wipe")
+            if (size(sl%effects(2)%motions) == 1) call check(sl%effects(2)%motions(1)%attr == "ppt_x" .and. &
+                sl%effects(2)%motions(1)%values(1) == "0-#ppt_w/2" .and. sl%effects(2)%motions(1)%values(2) == &
+                "#ppt_x" .and. sl%effects(2)%motions(1)%dur_ms == 1000 .and. &
+                abs(sl%effects(2)%motions(1)%decel - 1.0) < 1e-6, "from left of the page to its place")
+        end associate
+    end subroutine check_presentation_show
+
     subroutine check_presentation()
         !! An Impress file: a 28 by 15.75 cm page, a master with a blue band
         !! and a title placeholder, and a slide with a title in its 44 pt
