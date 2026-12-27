@@ -6,7 +6,7 @@ module fortodf_write
     !! back as the same model whatever styles the original used. Lengths
     !! are written in points, which twips divide into exactly.
     use iso_fortran_env, only: int8
-    use fortstd, only: status_t, status_fail, STD_ERR_IO, builder_t, write_file, str_to_bytes
+    use fortstd, only: status_t, status_fail, builder_t, write_file, str_to_bytes
     use fortstd_xml, only: xml_escape
     use fortzip, only: zip_writer_t, zip_add, zip_finish
     use fortdoc
