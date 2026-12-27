@@ -1223,7 +1223,7 @@ contains
             d%page_section = n
             d%after_section = .false.
         else if (d%after_section) then
-            call continuous(d, d%sections(d%page_section)%columns)
+            call continuous(d, (d%sections(d%page_section)%columns))
             d%after_section = .false.
         end if
     end subroutine section_turn
