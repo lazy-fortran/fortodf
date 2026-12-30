@@ -448,7 +448,8 @@ contains
         call check(st%ok() .and. doc_diff(e, back) == "", "the saved file reads as edited")
         call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
-            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt edited.odt " // &
+            call execute_command_line("cd " // dir // " && soffice -env:UserInstallation=file://$PWD/lo" // &
+                " --headless --convert-to txt edited.odt " // &
                 "> /dev/null 2>&1 && grep -q 'a  c1' edited.txt", exitstat=n)
             call check(n == 0, "LibreOffice opens the edited file and reads its text")
             n = size(e%body)
@@ -502,7 +503,8 @@ contains
             count(o%runs(1:o%n_runs)%change /= 0), "the tracked changes saved and read back")
         call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
-            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt tracked.odt " // &
+            call execute_command_line("cd " // dir // " && soffice -env:UserInstallation=file://$PWD/lo" // &
+                " --headless --convert-to txt tracked.odt " // &
                 "> /dev/null 2>&1 && test -s tracked.txt", exitstat=n)
             call check(n == 0, "LibreOffice opens the tracked changes")
         end if
@@ -567,7 +569,8 @@ contains
         call check(n == 0, "the added picture listed in the manifest")
         call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
-            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt structure.odt " // &
+            call execute_command_line("cd " // dir // " && soffice -env:UserInstallation=file://$PWD/lo" // &
+                " --headless --convert-to txt structure.odt " // &
                 "> /dev/null 2>&1 && grep -q 'Title' structure.txt", exitstat=n)
             call check(n == 0, "LibreOffice opens the edited structure")
         end if
@@ -608,7 +611,8 @@ contains
             o%paras(o%blocks(o%body(3))%index)%label, "the footnote and the list label are kept")
         call execute_command_line("command -v soffice > /dev/null 2>&1 || exit 1", exitstat=n)
         if (n == 0) then
-            call execute_command_line("cd " // dir // " && soffice --headless --convert-to txt written.odt " // &
+            call execute_command_line("cd " // dir // " && soffice -env:UserInstallation=file://$PWD/lo" // &
+                " --headless --convert-to txt written.odt " // &
                 "> /dev/null 2>&1 && grep -q 'wide' written.txt", exitstat=n)
             call check(n == 0, "LibreOffice opens the written file")
         end if
