@@ -2,7 +2,7 @@
 
 OpenDocument in Fortran: text documents (`.odt`) read into the common document
 model of [fortdoc](https://github.com/lazy-fortran/fortdoc), so that
-[fortoffice](https://github.com/lazy-fortran/fortoffice) lays them out, shows
+fortoffice lays them out, shows
 and prints them with the same engine as Word documents.
 
 ```fortran
