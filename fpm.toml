@@ -16,10 +16,10 @@ implicit-external = false
 source-form = "free"
 
 [dependencies]
-fortstd = { git = "https://github.com/lazy-fortran/fortstd.git", rev = "6c433d9685202db19f4b3ed5929fa8a38aa0181d" }
-fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "9a034dcb63d7cfc92f742e1e13594738fb6039b0" }
-fortdoc = { git = "https://github.com/lazy-fortran/fortdoc.git", rev = "d9f3d541eb1af9f50e846654b0e5ac6f40044f5a" }
-fortmath = { git = "https://github.com/lazy-fortran/fortmath.git", rev = "84648ba071b2d0f34d2410443e94a93fb0681b8d" }
+fortstd = { git = "https://github.com/lazy-fortran/fortstd.git", rev = "ebe02fcfca0480b70edd64e4e1cfb676d4735f66" }
+fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "cf269336896bcb33afbd03cdedda32fda4756c34" }
+fortdoc = { git = "https://github.com/lazy-fortran/fortdoc.git", rev = "e1056c76d39b83dca238fe47864c10015f07ea83" }
+fortmath = { git = "https://github.com/lazy-fortran/fortmath.git", rev = "b70159a4c9592e44ce9a67a1a15212554a5616ba" }
 
 [extra.fo]
 raise-pins = true
