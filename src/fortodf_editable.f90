@@ -12,7 +12,7 @@ submodule (fortodf_text) fortodf_editable
     !! whitespace collapsing removed left out. Splitting, joining, deleting
     !! and formatting are such walks over parts of paragraphs.
     use fortstd, only: STD_ERR_ARGUMENT, to_lower, write_file, str_to_bytes, builder_t
-    use fortstd_xml, only: xml_patch_t, xml_serialize, xml_escape, xml_name, xml_ns_number
+    use fortstd_xml, only: xml_name
     use fortzip, only: zip_writer_t, zip_add, zip_copy, zip_finish
     use fortodf_xmltext, only: encode
     use fortdoc_edit, only: PROP_BOLD, PROP_ITALIC, PROP_UNDERLINE, PROP_STRIKE, PROP_SIZE, PROP_COLOR, &
